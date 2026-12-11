@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU boundary checks using the installed Core and Ascend implementations."""
 
+import gc
 import math
 import mmap
 import sys
@@ -9,6 +10,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
+from unittest import TestCase
+from unittest.mock import Mock, call, patch
+from weakref import ref
 
 import pytest
 import torch
@@ -243,9 +247,10 @@ def test_single_rank_memfabric_offload_uses_shared_scene(shared_offload_sdk):
     assert config.alloc_size == config.reserve_size == allocations[0]
     assert dva_queries == [0]
     assert region.base_tensor.data_ptr() % 4096 == 0
+    assert region.base_tensor._hisparse_registration.cpu_accessible
 
 
-def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared_offload_sdk):
+def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared_offload_sdk, monkeypatch):
     _, group, configs, allocations, dva_queries = shared_offload_sdk
     leader = host_pool.MemFabricSharedHostRegion([32, 64], group=group)
     group.rank_in_group = 1
@@ -261,11 +266,20 @@ def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared
     assert dva_queries == [0]
     first = leader.base_tensor[:32]
     second = leader.base_tensor[32:96]
-    second.fill_(19)
-    torch.testing.assert_close(follower.base_tensor[32:96], second)
+    assert follower.base_tensor[32:96].data_ptr() == second.data_ptr()
+    assert leader.base_tensor._hisparse_registration.cpu_accessible
+    assert not follower.base_tensor._hisparse_registration.cpu_accessible
     assert second.data_ptr() == first.data_ptr() + 32
+    events = Mock()
+    monkeypatch.setattr(torch.npu, "synchronize", events.sync, raising=False)
+    binding = NS(storage=NS(worker=NS(drain=events.drain)))
+    leader.base_tensor._hisparse_registration.add_prefetch_binding(binding)
+    with pytest.raises(RuntimeError, match="CPU-accessible"):
+        follower.base_tensor._hisparse_registration.add_prefetch_binding(binding)
     leader.cleanup()
     leader.cleanup()
+    follower.cleanup()
+    assert events.mock_calls == [call.sync(leader.base_tensor._hisparse_registration.device), call.drain()]
 
 
 def test_shared_offload_resolves_distinct_device_mapping_per_rank(shared_offload_sdk):
@@ -504,6 +518,7 @@ def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy)
         tensor = host_pool.allocate_mapped_host((128,), torch.uint8, memfabric=True)
         mapping = tensor._hisparse_registration
         assert mapping.is_memfabric
+        assert mapping.cpu_accessible
         assert mapping.address_of(tensor[16:]) == device_address + 16
         if legacy:
             with pytest.raises(RuntimeError, match="one HiSparse Host pool"):
@@ -1043,42 +1058,422 @@ def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
     assert metadata.prefill_valid_token_mask is None
 
 
-def test_ordered_leader_passes_live_writer_slots_and_clears_them_for_mixed_batches(prefill_mask_builder):
+@pytest.mark.parametrize("group_swap", [True, False])
+def test_ordered_leader_passes_live_writer_slots_and_clears_them_for_mixed_batches(prefill_mask_builder, group_swap):
     calls = []
+    active_at_swap = []
+    events = Mock()
 
     def resolve(starts, args, stride, current_kv):
         calls.append((starts, stride, *current_kv))
 
     workspace = NS(ordered=NS(resolve=resolve))
     ops = hisparse_ops.HiSparseNPUOps(None, workspace, attention_block_stride=256)
+    ops.prefetch = NS(active=False, wait=events.wait)
+
+    def swap_in(*args, **kwargs):
+        events.swap(ops.follower)
+        if ops.follower is None:
+            active_at_swap.append(ops.prefetch.active)
+            if ops.ordered_inputs is not None:
+                ops._resolve(workspace, {})
+
+    def attention(query, *args, **kwargs):
+        events.attention(ops.follower)
+        return query
+
     slots = torch.tensor([510, 511, 256, 257], dtype=torch.int64)
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.index_group_index = 0
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
     impl._ordered_qli = True
-    impl._attention_physical = lambda query, *args, **kwargs: query
+    impl._attention_physical = attention
     impl._try_c8_resident_prefill = lambda query, *args: query
     impl.hisparse_cache = NS(
         slot_mapping=slots,
         mirror_slot_mapping=slots + 1024,
         source_block_table=torch.ones((2, 3), dtype=torch.int32),
+        prefetch_decode_group=group_swap,
         runtime=NS(cache_ops=ops),
-        swap_in=lambda *args, **kwargs: ops._resolve(workspace, {}) if ops.ordered_inputs is not None else None,
+        swap_in=swap_in,
     )
     query = torch.zeros((4, 1, 4))
     logical = torch.full((4, 2048), -1, dtype=torch.int32)
+
+    def run_group(metadata, *, active):
+        events.reset_mock()
+        expected = []
+        for index, follower in enumerate((None, 0, 1, 2)):
+            impl.index_group_index = index
+            impl._ordered_qli = follower is None
+            ops.follower = follower
+            impl._execute_sparse_flash_attention_process(query, None, None, logical, metadata, None, None)
+            expected.append(call.swap(follower))
+            if active and follower is not None:
+                expected.append(call.wait(follower))
+            expected.append(call.attention(follower))
+        assert events.mock_calls == expected
+
     target = prefill_mask_builder([0, 4], 4, num_decodes=1)
     target.num_decode_tokens = 4
     target.seq_lens.fill_(258)
     target.slot_mapping = slots + 2048
-    impl._execute_sparse_flash_attention_process(query, None, None, logical, target, None, None)
+    run_group(target, active=group_swap)
     ((starts, stride, lengths, mapping),) = calls
     assert starts is target.query_start_loc and lengths is target.seq_lens
     assert stride == 256 and mapping is slots
     mixed = prefill_mask_builder([0, 1, 4], 4, num_decodes=1)
-    impl._execute_sparse_flash_attention_process(query, None, None, logical, mixed, None, None)
+    run_group(mixed, active=False)
     assert ops.ordered_inputs is None and len(calls) == 1
+    assert active_at_swap == [group_swap, False]
+
+
+class TestOrderedPrefetchDispatch(TestCase):
+    def test_job_registration_retries_without_caching_an_unregistered_shape(self):
+        from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch
+
+        for mapped in (True, False):
+            with self.subTest(mapped=mapped):
+                worker = Mock()
+                register = worker.add_grouped if mapped else worker.add
+                register.side_effect = [RuntimeError("registration failed"), 17]
+                storage = NS(
+                    native_control=object() if mapped else None,
+                    source=torch.empty(2, 8, dtype=torch.int32),
+                    counts=torch.empty(2, dtype=torch.int32),
+                    packed=object(),
+                    staging=[object()] * 3,
+                    worker=worker,
+                )
+                binding = CpuPrefetch.__new__(CpuPrefetch)
+                binding.storage, binding.jobs, binding.ticket_ids = storage, {}, {}
+                binding.layers = [(None, torch.empty(8, dtype=torch.uint8), None)] * 3
+                factory = Mock(side_effect=lambda *args: object())
+                with patch.object(torch, "classes", NS(_C_ascend=NS(HiSparseCpuPrefetch=factory))):
+                    with self.assertRaisesRegex(RuntimeError, "registration failed"):
+                        binding._jobs_for(2)
+                    self.assertEqual((binding.jobs, binding.ticket_ids), ({}, {}))
+                    binding._jobs_for(2)
+                    binding._jobs_for(2)
+                    self.assertEqual(binding.ticket_ids, {2: 17})
+                    self.assertEqual(tuple(binding.jobs[2]), register.call_args.args)
+                    self.assertEqual((factory.call_count, register.call_count), (6, 2))
+
+    def test_profile_defers_transport_until_the_source_mapping_is_known(self):
+        from vllm_ascend.hisparse import backend
+        from vllm_ascend.hisparse.cpu_prefetch import PrefetchStorage
+
+        for accessible in (False, True):
+            with self.subTest(cpu_accessible=accessible):
+                resources = {}
+
+                def persistent(key, factory, resources=resources):
+                    if key not in resources:
+                        resources[key] = factory()
+                    return resources[key]
+
+                group = NS(_ascend_cpu_prefetch=True, followers=[object()] * 3)
+                group.shared_topk = NS(device_topk_rows=torch.empty(2, 8))
+                leader = NS(index_group=group, device="cpu", max_swap_rows=2, row_width=656, kv_dtype=torch.uint8)
+                group.leader = leader
+                context = {"attn": NS(hisparse_cache=NS(runtime=leader))}
+                manager = NS(get_persistent_resource=persistent)
+                with (
+                    patch("vllm.v1.worker.workspace.current_workspace_manager", return_value=manager),
+                    patch.object(backend, "_allocate_resolver_workspace", return_value=object()),
+                    patch.object(PrefetchStorage, "__init__", return_value=None) as transport,
+                ):
+                    backend.prepare_hisparse_workspaces(context, defer_prefetch=True)
+                    key = ("ascend_hisparse_cpu_prefetch", "cpu", 2, 8, 656)
+                    owner = resources[key]
+                    buffer = ref(owner.budget.packets)
+                    backend.prepare_hisparse_workspaces(context, defer_prefetch=True)
+                    self.assertIs(buffer(), owner.budget.packets)
+                    self.assertEqual(buffer().numel(), 3 * (64 + 2 * 8 * 656))
+                    self.assertEqual(owner.budget.source.shape, (2, 8))
+                    transport.assert_not_called()
+                    leader.registered_host_pool = NS(_hisparse_registration=NS(cpu_accessible=accessible))
+                    backend.prepare_hisparse_workspaces(context, defer_prefetch=True)
+                    again = PrefetchStorage.for_group(leader, cpu_accessible=accessible)
+                    self.assertIsNone(owner.budget)
+                    if accessible:
+                        self.assertIs(again, owner.storage)
+                        transport.assert_called_once()
+                        self.assertIs(transport.call_args.kwargs["budget"].packets, buffer())
+                    else:
+                        self.assertIsNone(again)
+                        self.assertIsNone(buffer())
+                        transport.assert_not_called()
+
+    def test_deferred_device_buffers_back_both_owner_transports(self):
+        from vllm_ascend.hisparse import cpu_prefetch
+
+        rows, topk, width = 2, 8, 656
+        packet_bytes = 64 + rows * topk * width
+        budget = cpu_prefetch._DeviceBuffers(
+            torch.empty(3 * packet_bytes, dtype=torch.uint8),
+            torch.empty((rows, topk), dtype=torch.int32),
+            torch.empty(rows, dtype=torch.int32),
+            torch.full((3,), -1, dtype=torch.int64),
+        )
+        real_empty, real_zeros = torch.empty, torch.zeros
+
+        def cpu_empty(*args, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return real_empty(*args, **kwargs)
+
+        def cpu_zeros(*args, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return real_zeros(*args, **kwargs)
+
+        native = NS(tensor=torch.empty(128 + rows * topk * 4, dtype=torch.uint8), device_ptr=4096, attach_worker=Mock())
+        with (
+            patch.object(torch, "npu", NS(Stream=Mock()), create=True),
+            patch.object(torch, "classes", NS(_C_ascend=NS(HiSparsePrefetchWorker=Mock()))),
+            patch.object(torch, "empty", side_effect=cpu_empty),
+            patch.object(torch, "zeros", side_effect=cpu_zeros),
+            patch.object(
+                cpu_prefetch, "NativePrefetchControl", side_effect=[native, cpu_prefetch.NativeHostMappingUnavailable()]
+            ),
+        ):
+            for mapped in (True, False):
+                storage = cpu_prefetch.PrefetchStorage("cpu", rows, topk, width, budget=budget)
+                self.assertIs(storage.control, budget.control)
+                self.assertEqual(storage.control.tolist(), [0, 0, 0])
+                offsets = [packet.data_ptr() - budget.packets.data_ptr() for packet in storage.staging]
+                self.assertEqual(offsets, [0, 0, 0] if mapped else [0, packet_bytes, 2 * packet_bytes])
+                if mapped:
+                    self.assertEqual(storage.staging[0].numel(), 64 + 3 * rows * topk * width)
+                    self.assertIsNone(storage.saved_source)
+                else:
+                    self.assertTrue(all(packet.numel() == packet_bytes for packet in storage.staging))
+                    self.assertIs(storage.saved_source, budget.source)
+                    self.assertIs(storage.saved_counts, budget.counts)
+
+    def test_ordered_mapped_plan_signals_once_from_the_leader_copy(self):
+        from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch
+
+        storage = NS(native_control=object(), mapped_dvas=(64, 128, 256), staging=[object()] * 3, control=object())
+        prefetch = CpuPrefetch.__new__(CpuPrefetch)
+        prefetch.active = True
+        prefetch.storage = storage
+        prefetch.staged = [True] * 3
+        prefetch.ticket_ids = {2: 17}
+        prefetch._jobs_for = Mock()
+        prefetch.start = Mock()
+        source, dest, counts = torch.empty(2, 8), torch.empty(2, 8), torch.empty(2)
+        args = {"swap_host_physical_rows": source, "swap_device_physical_rows": dest, "swap_counts": counts}
+
+        def resolve(*unused, **kwargs):
+            if storage.native_control is not None:
+                self.assertIs(prefetch.pending[0], source)
+                self.assertIs(prefetch.pending[1], dest)
+                self.assertIs(prefetch.pending[2], counts)
+                self.assertEqual(prefetch.staged, [False] * 3)
+                self.assertEqual(kwargs["prefetch_plan"], (storage.staging, storage.control, 17, 128, 256))
+            else:
+                self.assertNotIn("prefetch_plan", kwargs)
+
+        workspace = NS(ordered=NS(resolve=Mock(side_effect=resolve)))
+        ops = hisparse_ops.HiSparseNPUOps(object(), workspace)
+        ops.prefetch = prefetch
+        ops.ordered_inputs = (object(), object(), object())
+        sparse_copy = Mock()
+        with patch.dict(sys.modules, {"vllm_ascend.ops.triton.hisparse_sparse_copy": NS(sparse_copy=sparse_copy)}):
+            ops._resolve(workspace, args)
+            # Core makes fresh slice objects over the same three compact buffers.
+            views = source[:], dest[:], counts[:]
+            host, hot = object(), object()
+            ops.hisparse_gather_compact(host, hot, *views)
+            sparse_copy.assert_called_once_with(ops.host_mapping, host, hot, *views, signal=(storage.control, 64))
+            prefetch.start.assert_not_called()
+            prefetch._jobs_for.assert_called_once_with(2)
+
+            # A later standalone refill and a snapshot-mode plan retain their own publication.
+            ops.hisparse_gather_compact(host, hot, *views)
+            storage.native_control = None
+            ops._resolve(workspace, args)
+            ops.hisparse_gather_compact(host, hot, *views)
+            self.assertEqual(prefetch.start.call_args_list, [call(*views), call(*views)])
+            self.assertEqual([c.kwargs for c in sparse_copy.call_args_list[1:]], [{}, {}])
+            self.assertEqual(workspace.ordered.resolve.call_count, 2)
+
+    def test_native_control_worker_is_closed_before_unregister_on_retry_or_finalization(self):
+        events = Mock()
+        acl = Mock()
+        acl.aclrtHostMemMapCapabilities.side_effect = lambda device, mode, out: setattr(out._obj, "value", 1) or 0
+        acl.aclrtHostRegister.side_effect = lambda addr, size, mode, out: setattr(out._obj, "value", addr + 4096) or 0
+        acl.aclrtHostUnregister = events.unregister
+        events.unregister.return_value = 0
+        npu = NS(current_device=lambda: 0, synchronize=events.sync)
+        real_empty = torch.empty
+
+        def cpu_empty(*args, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return real_empty(*args, **kwargs)
+
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(torch, "empty", side_effect=cpu_empty),
+            patch.object(host_pool.ctypes, "CDLL", return_value=acl),
+        ):
+            for automatic in (False, True):
+                with self.subTest(automatic=automatic):
+                    events.reset_mock()
+                    control = host_pool.NativePrefetchControl(4104)
+                    addr = control.tensor.data_ptr()
+                    dev = control.tensor._hisparse_registration.device
+                    self.assertEqual(addr % mmap.PAGESIZE, 0)
+                    self.assertEqual((control.tensor.numel(), control.tensor.dtype), (4104, torch.uint8))
+                    self.assertEqual(control.device_ptr, addr + 4096)
+                    registered_bytes = math.ceil(4104 / mmap.PAGESIZE) * mmap.PAGESIZE
+                    self.assertEqual(acl.aclrtHostRegister.call_args.args[:2], (addr, registered_bytes))
+                    control.attach_worker(NS(close=events.join))
+                    with self.assertRaisesRegex(RuntimeError, "without a worker"):
+                        control.attach_worker(NS())
+                    if automatic:
+                        del control
+                        gc.collect()
+                    else:
+                        events.join.side_effect = [RuntimeError("pending worker"), None]
+                        with self.assertRaisesRegex(RuntimeError, "pending worker"):
+                            control.close()
+                        self.assertEqual(events.mock_calls, [call.sync(dev), call.join()])
+                        events.reset_mock()
+                        control.close()
+                        control.close()
+                        events.join.side_effect = None
+                    self.assertEqual(events.mock_calls, [call.sync(dev), call.join(), call.unregister(addr)])
+
+    def test_native_control_optional_failure_only_for_missing_capability(self):
+        tensor = torch.empty(64, dtype=torch.uint8)
+        acl = Mock()
+        acl.aclrtHostMemMapCapabilities.return_value = 0
+        with (
+            patch.object(torch, "npu", NS(current_device=lambda: 0), create=True),
+            patch.object(host_pool.ctypes, "CDLL", return_value=acl),
+        ):
+            with self.assertRaises(host_pool.NativeHostMappingUnavailable):
+                host_pool.MappedHostTensor(tensor)
+            acl.aclrtHostMemMapCapabilities.return_value = 17
+            with self.assertRaisesRegex(RuntimeError, "query failed: 17") as failure:
+                host_pool.MappedHostTensor(tensor)
+            self.assertNotIsInstance(failure.exception, host_pool.NativeHostMappingUnavailable)
+            acl.aclrtHostRegister.assert_not_called()
+            acl.aclrtHostMemMapCapabilities.side_effect = lambda device, mode, out: setattr(out._obj, "value", 1) or 0
+            acl.aclrtHostRegister.return_value = 31
+            with self.assertRaisesRegex(RuntimeError, "aclrtHostRegister for HiSparse failed: 31") as failure:
+                host_pool.MappedHostTensor(tensor)
+            self.assertNotIsInstance(failure.exception, host_pool.NativeHostMappingUnavailable)
+
+    def test_mappings_retain_shared_jobs_through_failed_drain_and_release(self):
+        events = Mock()
+        with patch.object(torch, "npu", NS(current_device=lambda: 0, synchronize=events.sync), create=True):
+            first, second = [
+                host_pool.MappedHostTensor(torch.empty(64, dtype=torch.uint8), memfabric_device_ptr=4096)
+                for _ in range(2)
+            ]
+            device = first.device
+            first._memfabric_cleanup = NS(close=events.free_first)
+            second._memfabric_cleanup = NS(close=events.free_second)
+            storage = NS(worker=NS(drain=events.drain))
+            shared, sibling = Mock(storage=storage), Mock(storage=storage)
+            shared_ref, sibling_ref, first_ref = ref(shared), ref(sibling), ref(first)
+            first.add_prefetch_binding(shared)
+            first.add_prefetch_binding(sibling)
+            second.add_prefetch_binding(shared)
+            del shared, sibling, first
+            gc.collect()
+            first = first_ref()
+            self.assertIsNotNone(first)
+            events.drain.side_effect = [RuntimeError("worker busy"), None, None]
+            with self.assertRaisesRegex(RuntimeError, "worker busy"):
+                first.close()
+            self.assertEqual(events.mock_calls, [call.sync(device), call.drain()])
+            self.assertFalse(first.closed)
+            self.assertIsNotNone(sibling_ref())
+            first.close()
+            first.close()
+            self.assertIsNone(sibling_ref())
+            self.assertIsNotNone(shared_ref())
+            with self.assertRaisesRegex(RuntimeError, "live"):
+                first.add_prefetch_binding(shared_ref())
+            second.close()
+            self.assertIsNone(shared_ref())
+            self.assertEqual(
+                events.mock_calls,
+                [
+                    call.sync(device),
+                    call.drain(),
+                    call.sync(device),
+                    call.drain(),
+                    call.free_first(),
+                    call.sync(device),
+                    call.drain(),
+                    call.free_second(),
+                ],
+            )
+
+    def test_cpu_prefetch_binding_respects_host_mapping_ownership(self):
+        backend = AscendHiSparseBackend()
+        workspace = NS(ordered=object())
+        storage = object()
+        lookup = Mock(side_effect=lambda runtime, *, cpu_accessible: storage if cpu_accessible else None)
+        factory = Mock()
+        module = NS(CpuPrefetch=factory, PrefetchStorage=NS(for_group=lookup))
+        with patch.dict(sys.modules, {"vllm_ascend.hisparse.cpu_prefetch": module}):
+            for accessible in (True, False):
+                with self.subTest(cpu_accessible=accessible):
+                    factory.reset_mock()
+                    lookup.reset_mock()
+                    mapping = NS(cpu_accessible=accessible)
+                    pool = NS(_hisparse_registration=mapping)
+                    group = NS(_ascend_cpu_prefetch=True)
+                    layers = [
+                        NS(index_group=group, registered_host_pool=pool, kv_dtype=torch.bfloat16) for _ in range(4)
+                    ]
+                    group.leader, *group.followers = layers
+                    group.leader._ascend_profiled_cache_ops = workspace, None
+                    for layer in layers:
+                        if accessible:
+                            layer.host_cache = object()
+                            layer.hot = NS(cache=object())
+                        layer.cache_ops = backend.create_cache_ops(layer)
+                        self.assertIs(layer.cache_ops.host_mapping, mapping)
+                    lookup.assert_called_once_with(group.leader, cpu_accessible=accessible)
+                    if accessible:
+                        factory.assert_called_once_with(storage, measure=False)
+                        self.assertEqual(
+                            factory.return_value.bind.call_args_list,
+                            [call(i, mapping, layer.host_cache, layer.hot.cache) for i, layer in enumerate(layers[1:])],
+                        )
+                        self.assertTrue(all(layer.cache_ops.prefetch is factory.return_value for layer in layers))
+                    else:
+                        factory.assert_not_called()
+                        self.assertTrue(all(layer.cache_ops.prefetch is None for layer in layers))
+
+    def test_gather_starts_before_leader_copy_and_skips_active_followers(self):
+        events = Mock()
+        sparse = NS(sparse_copy=events.sparse_copy)
+        prefetch = NS(active=True, start=events.start, wait=events.wait)
+        workspace = NS(ordered=object())
+        layers = [hisparse_ops.HiSparseNPUOps(object(), workspace) for _ in range(4)]
+        for i, follower in enumerate(layers[1:]):
+            follower.follower = i
+        descriptors = (object(), object(), object())
+        inputs = [(object(), object(), *descriptors) for _ in layers]
+        copies = [call.sparse_copy(layer.host_mapping, *args) for layer, args in zip(layers, inputs)]
+        with patch.dict(sys.modules, {"vllm_ascend.ops.triton.hisparse_sparse_copy": sparse}):
+            for mode in ("decode", "mixed", "disabled"):
+                with self.subTest(mode=mode):
+                    events.reset_mock()
+                    prefetch.active = mode == "decode"
+                    for layer, args in zip(layers, inputs):
+                        layer.prefetch = None if mode == "disabled" else prefetch
+                        layer.hisparse_gather_compact(*args)
+                    expected = [call.start(*descriptors), copies[0]]
+                    self.assertEqual(events.mock_calls, expected if mode == "decode" else copies)
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])

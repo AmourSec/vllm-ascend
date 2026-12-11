@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Translate HiSparse's paged, variable-width batches to and from SparseKvPlan."""
 
+import torch
 from vllm.triton_utils import tl, triton
 
 
@@ -34,7 +35,25 @@ def _lookup(table, row, tokens, columns, stride, BLOCK: tl.constexpr, HOT: tl.co
     return tl.where(block >= (0 if HOT else 1), block * BLOCK + tokens % BLOCK, -1)
 
 
-@triton.jit(do_not_specialize=["rows", "num_states", "host_rows"])
+@triton.jit
+def _try_reserve_prefetch(first, second, third, control, ticket, SNAPSHOT: tl.constexpr):
+    previous = tl.load(control).to(tl.uint64)
+    active = (previous == 0) | (tl.load(third) != 0)
+    if active:
+        # Completion of the last follower retires the whole previous CPU batch.
+        tl.store(first, 0)
+        tl.store(second, 0)
+        tl.store(third, 0)
+        epoch = (previous >> 32) + 1
+        message = (epoch << 32) | ticket.to(tl.uint64)
+        tl.store(control, message)
+        if SNAPSHOT:
+            tl.store(control + 2, message)
+    tl.store(control + 1, active.to(tl.int64))
+    return active
+
+
+@triton.jit(do_not_specialize=["rows", "num_states", "host_rows", "prefetch_ticket"])
 def _prepare(
     starts,
     lengths,
@@ -63,6 +82,11 @@ def _prepare(
     logical_stride,
     host_rows,
     num_states,
+    ready_first,
+    ready_second,
+    ready_third,
+    prefetch_control,
+    prefetch_ticket: tl.int64,
     WIDTH: tl.constexpr,
     CAP: tl.constexpr,
     K: tl.constexpr,
@@ -70,6 +94,9 @@ def _prepare(
 ):
     req = tl.program_id(0)
     tile = tl.program_id(1)
+    if prefetch_control is not None:
+        if (req == 0) & (tile == 0):
+            _try_reserve_prefetch(ready_first, ready_second, ready_third, prefetch_control, prefetch_ticket, False)
     start = tl.load(starts + req)
     end = tl.minimum(tl.minimum(rows, tl.load(valid_rows)), tl.load(starts + req + 1))
     active = (start >= 0) & (start < end)
@@ -129,7 +156,7 @@ def _prepare(
 
 
 @triton.jit(
-    do_not_specialize=["rows", "num_reqs", "num_states", "hot_rows"],
+    do_not_specialize=["rows", "num_reqs", "num_states", "hot_rows", "count_dva", "source_dva"],
     do_not_specialize_on_alignment=["miss_count", "miss_src", "miss_dst", "device_out", "attention"],
 )
 def _publish(
@@ -168,6 +195,9 @@ def _publish(
     attn_block,
     hot_rows,
     num_states,
+    prefetch_control,
+    count_dva: tl.int64,
+    source_dva: tl.int64,
     WIDTH: tl.constexpr,
     CAP: tl.constexpr,
     K: tl.constexpr,
@@ -214,6 +244,12 @@ def _publish(
         dst = _lookup(hot, req, target, CAP // BLOCK, hot_stride, BLOCK, True)
         tl.store(miss_src + index * K + col, src)
         tl.store(miss_dst + index * K + col, dst)
+        if prefetch_control is not None:
+            if tl.load(prefetch_control + 1) != 0:
+                # Preserve the mapped tails. The following leader refill
+                # publishes the ticket after all row programs have retired.
+                tl.store(count_dva.to(tl.pointer_type(tl.int32)) + index, n)
+                tl.store(source_dva.to(tl.pointer_type(tl.int32)) + index * K + col, src, col < n)
     elif index == rows:
         # One writer per group stream. Count the plan's compact prefixes
         # directly, avoiding contended int64 atomics for each query.
@@ -242,9 +278,13 @@ def _publish(
             tl.store(lru + pos, age.to(tl.int16))
 
 
-def prepare_ordered(plan, starts, args, requests, current_kv=None):
+def prepare_ordered(plan, starts, args, requests, current_kv=None, prefetch_plan=None):
     source, resident = args["source_block_table"], args["resident_block_table"]
     logical = args["global_indices"]
+    ready, control, ticket = (None, None, None), None, 0
+    if prefetch_plan is not None:
+        packets, control, ticket, _, _ = prefetch_plan
+        ready = tuple(packet[32:40].view(torch.int64) for packet in packets)
     _prepare[(requests, plan.width + plan.capacity // 1024)](
         starts,
         *(current_kv or (None, None)),
@@ -272,6 +312,9 @@ def prepare_ordered(plan, starts, args, requests, current_kv=None):
         logical.stride(0),
         args["host_cache"].size(0),
         plan.shadow.size(0),
+        *ready,
+        control,
+        ticket,
         WIDTH=plan.width,
         CAP=plan.capacity,
         K=2048,
@@ -280,9 +323,12 @@ def prepare_ordered(plan, starts, args, requests, current_kv=None):
     )
 
 
-def publish_ordered(plan, starts, args, requests, stride):
+def publish_ordered(plan, starts, args, requests, stride, prefetch_plan=None):
     source, hot = args["source_block_table"], args["hot_block_table"]
     rows = args["global_indices"].size(0)
+    control, count_dva, source_dva = None, 0, 0
+    if prefetch_plan is not None:
+        _, control, _, count_dva, source_dva = prefetch_plan
     _publish[(rows + 1 + requests * (plan.capacity // 1024),)](
         starts,
         args["request_state_indices"],
@@ -319,10 +365,172 @@ def publish_ordered(plan, starts, args, requests, stride):
         stride,
         args["hot_cache"].size(0) * 128,
         plan.shadow.size(0),
+        control,
+        count_dva,
+        source_dva,
         MAX_ROWS=triton.next_power_of_2(plan.selected.numel()),
         WIDTH=plan.width,
         CAP=plan.capacity,
         K=2048,
         BLOCK=128,
+        multibuffer=False,
+    )
+
+
+@triton.jit(do_not_specialize=["ticket"])
+def _reserve_prefetch(first, second, third, control, ticket: tl.int64, SNAPSHOT: tl.constexpr):
+    _try_reserve_prefetch(first, second, third, control, ticket, SNAPSHOT)
+
+
+@triton.jit
+def _save_live_prefix(
+    source, counts, saved_source, saved_counts, row, K: tl.constexpr, BLOCK: tl.constexpr, CACHE: tl.constexpr
+):
+    count = tl.load(counts + row)
+    tl.store(saved_counts + row, count, cache_modifier=CACHE)
+    col = tl.arange(0, BLOCK)
+    live = (col < count) & (col < K)
+    index = row * K + col
+    values = tl.load(source + index, live, other=0)
+    tl.store(saved_source + index, values, live, cache_modifier=CACHE)
+
+
+@triton.jit(do_not_specialize_on_alignment=["source", "counts", "saved_source", "saved_counts"])
+def _save_prefetch_inputs(source, counts, saved_source, saved_counts, control, K: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    if tl.load(control + 1) != 0:
+        _save_live_prefix(source, counts, saved_source, saved_counts, row, K, BLOCK, "")
+
+
+@triton.jit(
+    do_not_specialize=["source_dva", "count_dva", "ticket", "rows"],
+    do_not_specialize_on_alignment=["source", "counts"],
+)
+def _save_mapped_prefetch(
+    source,
+    counts,
+    first,
+    second,
+    third,
+    control,
+    source_dva: tl.int64,
+    count_dva: tl.int64,
+    ticket: tl.int64,
+    rows,
+    SMALL: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CACHE: tl.constexpr,
+):
+    saved_source = source_dva.to(tl.pointer_type(tl.int32))
+    saved_counts = count_dva.to(tl.pointer_type(tl.int32))
+    if SMALL:
+        if _try_reserve_prefetch(first, second, third, control, ticket, False):
+            for row in range(rows):
+                _save_live_prefix(source, counts, saved_source, saved_counts, row, K, BLOCK, CACHE)
+    elif tl.load(control + 1) != 0:
+        _save_live_prefix(source, counts, saved_source, saved_counts, tl.program_id(0), K, BLOCK, CACHE)
+
+
+@triton.jit(do_not_specialize=["mailbox_dva"])
+def _publish_mapped_prefetch(control, mailbox_dva: tl.int64, CACHE: tl.constexpr):
+    if tl.load(control + 1) != 0:
+        message = tl.load(control).to(tl.uint64)
+        tl.store(mailbox_dva.to(tl.pointer_type(tl.uint64)), message, cache_modifier=CACHE)
+
+
+def reserve_prefetch(source, counts, saved_source, saved_counts, packets, control, ticket_id):
+    """Reserve three staging packets together before snapshotting this step's descriptors."""
+    if not 0 < ticket_id <= 0xFFFFFFFF:
+        raise ValueError("The HiSparse prefetch ticket must fit in a nonzero unsigned 32-bit field.")
+    _reserve_prefetch[(1,)](
+        *(packet[32:40].view(torch.int64) for packet in packets), control, ticket_id, SNAPSHOT=True, multibuffer=False
+    )
+    rows = counts.numel()
+    if rows:
+        topk = source.size(1)
+        _save_prefetch_inputs[(rows,)](
+            source,
+            counts,
+            saved_source,
+            saved_counts,
+            control,
+            K=topk,
+            BLOCK=triton.next_power_of_2(topk),
+            multibuffer=False,
+        )
+
+
+def reserve_prefetch_mapped(
+    source,
+    counts,
+    packets,
+    control,
+    mailbox_dva,
+    count_dva,
+    source_dva,
+    ticket_id,
+    *,
+    compile_mode=None,
+    cache_modifier="",
+):
+    """Reserve staging and publish live descriptors through the CPU allocation's registered device addresses."""
+    if not 0 < ticket_id <= 0xFFFFFFFF:
+        raise ValueError("The HiSparse prefetch ticket must fit in a nonzero unsigned 32-bit field.")
+    if mailbox_dva <= 0 or mailbox_dva % 8 or count_dva <= 0 or count_dva % 4 or source_dva <= 0 or source_dva % 4:
+        raise ValueError("HiSparse prefetch requires aligned mailbox, count and source device addresses")
+    rows, topk = source.shape
+    if counts.numel() != rows:
+        raise ValueError("HiSparse prefetch requires one count per source row")
+    ready = tuple(packet[32:40].view(torch.int64) for packet in packets)
+    small = rows <= 4
+    if not small:
+        _reserve_prefetch[(1,)](*ready, control, ticket_id, SNAPSHOT=False, multibuffer=False)
+    options = {} if compile_mode is None else {"compile_mode": compile_mode}
+    _save_mapped_prefetch[(1 if small else rows,)](
+        source,
+        counts,
+        *ready,
+        control,
+        source_dva,
+        count_dva,
+        ticket_id,
+        rows,
+        SMALL=small,
+        K=topk,
+        BLOCK=triton.next_power_of_2(max(1, topk)),
+        CACHE=cache_modifier,
+        **options,
+    )
+    # A stream-ordered, separate launch publishes the entire 64-bit ticket
+    # only after every row program has finished its mapped stores.
+    _publish_mapped_prefetch[(1,)](control, mailbox_dva, CACHE=cache_modifier, **options)
+
+
+@triton.jit(do_not_specialize=["rows"], do_not_specialize_on_alignment=["counts"])
+def _select_prefetch_packet(packet, control, choice, totals, counts, rows, TILE: tl.constexpr):
+    active = tl.load(control + 1) != 0
+    # A single aligned word publishes success (1) or failure (2) after DMA.
+    # Zero also selects MTE while the worker is still writing the packet.
+    staged = tl.load(packet, active, other=0) == 1
+    tl.store(choice, (~staged).to(tl.int32))
+    row = tl.arange(0, TILE)
+    moved = tl.sum(tl.load(counts + row, row < rows, other=0), axis=0).to(tl.int64)
+    tl.store(totals, tl.load(totals) + 1)
+    tl.store(totals + 1, tl.load(totals + 1) + tl.where(staged, moved, 0))
+    tl.store(totals + 2, tl.load(totals + 2) + tl.where(staged, 0, moved))
+
+
+def select_prefetch_packet(packet, control, choice, totals, counts):
+    """Freeze one follower's source for all scatter programs, with zero denoting staging."""
+    rows = counts.numel()
+    _select_prefetch_packet[(1,)](
+        packet[32:40].view(torch.int64),
+        control,
+        choice,
+        totals,
+        counts,
+        rows,
+        TILE=triton.next_power_of_2(max(1, rows)),
         multibuffer=False,
     )

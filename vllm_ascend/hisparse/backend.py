@@ -56,7 +56,7 @@ def _allocate_attention_lengths(runtime: HiSparseRuntime) -> tuple[torch.Tensor,
 
 
 @torch.inference_mode(False)
-def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
+def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, defer_prefetch: bool = False) -> None:
     """Create real next-binding storage before Worker memory profiling.
 
     Core fixes group geometry when loading the model. Retain one scratch owner
@@ -80,6 +80,12 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any]) -> None:
                 key, lambda runtime=runtime: _allocate_resolver_workspace(runtime)
             )
             group._ascend_profiled_resolver = workspace
+        if getattr(group, "_ascend_cpu_prefetch", False) and runtime is group.leader:
+            from vllm_ascend.hisparse.cpu_prefetch import PrefetchStorage
+
+            mapping = getattr(getattr(runtime, "registered_host_pool", None), "_hisparse_registration", None)
+            accessible = mapping.cpu_accessible if mapping is not None else (None if defer_prefetch else True)
+            PrefetchStorage.for_group(runtime, cpu_accessible=accessible)
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
 
@@ -186,6 +192,17 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
         )
+        if getattr(group, "_ascend_cpu_prefetch", False):
+            from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch, PrefetchStorage
+
+            if runtime is group.leader:
+                storage = PrefetchStorage.for_group(runtime, cpu_accessible=mapping.cpu_accessible)
+                if storage is not None:
+                    ops.prefetch = CpuPrefetch(storage, measure=getattr(group, "_ascend_measure_prefetch", False))
+            elif mapping.cpu_accessible and group.leader.cache_ops.prefetch is not None:
+                ops.prefetch = group.leader.cache_ops.prefetch
+                ops.follower = group.followers.index(runtime)
+                ops.prefetch.bind(ops.follower, mapping, runtime.host_cache, runtime.hot.cache)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
         return ops

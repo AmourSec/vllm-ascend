@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import io
+import json
 import runpy
 import unittest
 from copy import deepcopy
+from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -16,6 +20,138 @@ summarize = _SCRIPT["summarize"]
 
 
 class TestGlm52Benchmark(unittest.TestCase):
+    def test_profile_captures_four_full_steps_after_warmup_and_stops_on_error(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                engine = Mock()
+                engine.has_unfinished_requests.side_effect = [True] * 9 + [False]
+
+                def step(engine=engine, fail=fail):
+                    n = engine.step.call_count
+                    if fail and n == 5:
+                        raise RuntimeError("engine failed")
+                    out = SimpleNamespace(token_ids=[1] * n)
+                    return [SimpleNamespace(request_id="bench-0", outputs=[out], finished=n == 9)]
+
+                engine.step.side_effect = step
+                model = Mock()
+                events = []
+
+                def record(name, events=events, engine=engine):
+                    events.append((name, engine.step.call_count))
+
+                model.start_profile.side_effect = record
+                model.stop_profile.side_effect = partial(record, "stop")
+                profile = partial(_SCRIPT["_profile_window"], model, "decode")
+                with (
+                    patch.dict("sys.modules", {"torch": Mock()}),
+                    patch.object(_SCRIPT["time"], "perf_counter_ns", side_effect=AssertionError("timed trace")),
+                ):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "engine failed"):
+                            decode(engine, ["a"], SimpleNamespace(max_tokens=9), 2, profile=profile)
+                    else:
+                        report = decode(engine, ["a"], SimpleNamespace(max_tokens=9), 2, profile=profile)
+                        self.assertEqual(report["profiled_steps"], [3, 4, 5, 6])
+                        self.assertEqual(report["token_ids"], [[1] * 9])
+                        self.assertNotIn("steps", report)
+                self.assertEqual(events, [("decode", 3), ("stop", 5 if fail else 7)])
+
+    def test_profile_mode_requires_an_in_process_worker_and_marks_the_workload(self):
+        main = _SCRIPT["main"]
+        for flags in ([], ["--in-process", "--tp", "4"], ["--in-process", "--verify-copy", "--ordered"]):
+            with (
+                patch("sys.argv", ["b", "run", "model", "out.json", "--profile-dir", "trace", *flags]),
+                patch("sys.stderr", new_callable=io.StringIO),
+                self.assertRaises(SystemExit),
+            ):
+                main()
+        with TemporaryDirectory() as tmp:
+            vllm = Mock()
+            vllm.LLM.return_value.get_metrics.return_value = []
+            output, trace = Path(tmp) / "out.json", Path(tmp) / "trace"
+            flags = ["b", "run", "model", str(output), "--in-process", "--profile-dir", str(trace)]
+            with (
+                patch("sys.argv", flags),
+                patch.dict("sys.modules", {"vllm": vllm, "vllm.sampling_params": Mock()}),
+                patch.dict("os.environ"),
+                patch.dict(main.__globals__, decode=Mock(return_value={"profiled_steps": [5, 6, 7, 8]})),
+                patch("builtins.print"),
+            ):
+                main()
+            report = json.loads(output.read_text())
+            self.assertTrue(report["workload"]["profiled"])
+            self.assertEqual(vllm.LLM.call_args.kwargs["profiler_config"]["torch_profiler_dir"], str(trace.resolve()))
+            self.assertNotIn("tpot_ms", report["summary"])
+            with self.assertRaisesRegex(ValueError, "Profiled runs"):
+                compare(report, report)
+
+    def test_task_trace_distinguishes_summed_device_busy_and_exposed_time(self):
+        script = Path(_SCRIPT["__file__"]).with_name("summarize_prefetch_trace.py")
+        calc = runpy.run_path(str(script))["summarize"]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "task_time.csv"
+            path.write_text(
+                "Device_id,kernel_name,kernel_type,task_start(us),task_stop(us)\n"
+                "0,_sparse_copy_kernel,KERNEL_AIVEC,0,8\n"
+                "0,_sparse_copy_kernel,AI_VECTOR_CORE,4,12\n"
+                "0,GroupedMatmul,MIX_AIV,5,9\n"
+                "0,_select_prefetch_packet,KERNEL_AIVEC,10,12\n"
+                "0,N/A,EVENT WAIT,2,15\n"
+                "0,SparseKvPlan,AI_CORE,14,16\n"
+                "0,N/A,MODEL_WAIT_COMPLETE,0,16\n"
+                "0,_prepare_pos_seq_lens_kernel,KERNEL_AIVEC,16,18\n"
+            )
+            categories = calc(path)["categories"]
+            sparse = categories["sparse_copy"]
+            self.assertEqual((sparse["task_us"], sparse["busy_us"], sparse["exposed_us"]), (16, 12, 6))
+            self.assertEqual(categories["mailbox"]["exposed_us"], 0)
+            self.assertEqual(categories["stream_wait"]["exposed_us"], 2)
+            self.assertEqual(categories["plan"]["exposed_us"], 2)
+            self.assertEqual(categories["other_kernel"]["task_us"], 6)
+
+    def test_cpu_prefetch_cli_and_workload_compatibility(self):
+        main = _SCRIPT["main"]
+        with (
+            patch("sys.argv", ["bench", "run", "model", "out.json", "--cpu-prefetch"]),
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            self.assertRaises(SystemExit),
+        ):
+            main()
+        self.assertIn("--cpu-prefetch requires --ordered", stderr.getvalue())
+
+        vllm = Mock()
+        vllm.LLM.return_value.get_metrics.return_value = []
+        trial = {"steps": [{"tokens": 1, "ms": 1}], "token_ids": [[1] * 64]}
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict("sys.modules", {"vllm": vllm, "vllm.sampling_params": Mock()}),
+            patch.dict("os.environ"),
+            patch.dict(main.__globals__, decode=Mock(return_value=trial)),
+            patch("builtins.print") as output,
+        ):
+            paths = [str(Path(tmp) / f"{name}.json") for name in ("ordered", "cpu")]
+            for path, flags in zip(paths, ([], ["--cpu-prefetch"])):
+                with patch("sys.argv", ["bench", "run", "model", path, "--ordered", *flags]):
+                    main()
+                config = vllm.LLM.call_args.kwargs["additional_config"]
+                self.assertTrue(config["hisparse_ordered_plan"])
+                self.assertIs(config.get("hisparse_cpu_prefetch", False), bool(flags))
+            before, after = [json.loads(Path(path).read_bytes()) for path in paths]
+            self.assertIs(before["cpu_prefetch"], False)
+            self.assertIs(after["cpu_prefetch"], True)
+            self.assertNotIn("cpu_prefetch", after["workload"])
+            self.assertEqual(before["workload"], after["workload"])
+            flags = ["--ordered-baseline", "--require-cpu-prefetch"]
+            with patch("sys.argv", ["bench", "compare", *paths, *flags]):
+                main()
+            self.assertEqual(json.loads(output.call_args.args[0])["matched_tokens"], 64)
+            with (
+                patch("sys.argv", ["bench", "compare", *reversed(paths), *flags]),
+                self.assertRaisesRegex(ValueError, "CPU prefetch"),
+            ):
+                main()
+
     def test_copy_diagnostic_excludes_stale_descriptors(self):
         pairs = _SCRIPT["_miss_pairs"]
         packed = [[6, 8], [10, -1]]
@@ -29,6 +165,109 @@ class TestGlm52Benchmark(unittest.TestCase):
         destination[1][0] = 4
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             pairs([2, 1], packed, source, destination)
+
+    def test_cpu_prefetch_audit_counts_only_full_decode_steps(self):
+        audit = _SCRIPT["CopyAuditWorker"]()
+        layers = [Mock(is_group_leader=i == 0, resident_source_index=0) for i in range(4)]
+        names = {layer: f"layer-{i}" for i, layer in enumerate(layers, start=6)}
+        layers[0].cache_ops.workspace.ordered.width = 2
+        layers[0].index_group.followers = layers[1:]
+        prefetch = Mock()
+        for layer in layers:
+            layer.cache_ops.prefetch = prefetch
+        worker = SimpleNamespace(_row_mirrors=[SimpleNamespace(destination_start=23, source_starts=(256,), num_rows=2)])
+        engine = Mock()
+        engine.has_unfinished_requests.side_effect = [True] * 5 + [False]
+        engine.step.side_effect = [
+            [SimpleNamespace(request_id="bench-0", outputs=[SimpleNamespace(token_ids=[1] * n)], finished=n == 5)]
+            for n in (1, 2, 3, 4, 5)
+        ]
+        # Warmup has a historical CPU failure. New completions may lag a step,
+        # and each consumer can independently choose staging or MTE.
+        workers = [[(4, 10, 1)] * 3, [(4, 10, 1)] * 3, [(4, 10, 1), (5, 17, 1), (5, 17, 1)], [(6, 22, 1)] * 3]
+        consumers = [
+            [(8, 9, 7)] * 3,
+            [(9, 9, 7)] * 3,
+            [(10, 9, 10), (10, 10, 9), (10, 12, 7)],
+            [(11, 10, 11), (11, 12, 9), (11, 13, 8)],
+        ]
+        prefetch.stats.side_effect = lambda: workers[engine.step.call_count - 1]
+        prefetch.consumption.side_effect = lambda: consumers[engine.step.call_count - 1]
+        group = Mock(
+            side_effect=[
+                {
+                    "checked_bytes": {name: sum(counts) * 1152 for name in names.values()},
+                    "misses": counts,
+                    "current_hits_by_lane": [2, 1],
+                }
+                for counts in ([0, 0], [2, 1], [1, 1])
+            ]
+        )
+        with (
+            patch.object(audit, "_audit_targets", return_value=(worker, names)),
+            patch.dict(decode.__globals__, _check_layer_copy=Mock(return_value=2304), _verify_group=group),
+        ):
+            result = decode(
+                engine,
+                ["a"],
+                SimpleNamespace(max_tokens=5),
+                warmup_steps=0,
+                verify=lambda: audit.verify_hisparse_copy(1, 2, True),
+                begin_verify=audit.begin_hisparse_prefetch_audit,
+            )
+        self.assertEqual(prefetch.stats.call_count, 4)
+        self.assertEqual(prefetch.consumption.call_count, 4)
+        for i, used in enumerate((1, 3, 4), start=7):
+            self.assertEqual(
+                result["cpu_prefetch"][f"layer-{i}"],
+                dict(
+                    worker_completions=2,
+                    cpu_h2d_rows=12,
+                    cpu_payload_failures=0,
+                    steps_seen=3,
+                    consumed_staging_rows=used,
+                    fallback_rows=5 - used,
+                    consumption_coverage_fraction=used / 5,
+                ),
+            )
+        self.assertIsNone(result["checks"][0]["layer-6"]["cpu_prefetch"]["layer-7"]["consumption_coverage_fraction"])
+        layers[-1].cache_ops.prefetch = None
+        with self.assertRaisesRegex(RuntimeError, "shared CPU prefetcher"):
+            _SCRIPT["_prefetch_stats"](names)
+
+    def test_cpu_prefetch_rejects_regressions_failed_transfers_or_incomplete_device_consumption(self):
+        previous = {"a": {layer: (1, 7, 0, 4, 18, 2) for layer in "bcd"}}
+        groups = {"a": {"checked_bytes": dict.fromkeys("abcd", 1152), "misses": [1, 2]}}
+        for bad in (
+            (1, 7, 0, 4, 20, 3),
+            (1, 7, 0, 6, 20, 3),
+            (1, 7, 0, 5, 20, 2),
+            (1, 7, 0, 5, 22, 1),
+            (2, 10, 1, 5, 20, 3),
+            (0, 10, 0, 5, 20, 3),
+        ):
+            current = {"a": {layer: (2, 10, 0, 5, 20, 3) for layer in "bcd"}}
+            current["a"]["d"] = bad
+            with self.subTest(values=bad), self.assertRaisesRegex(ValueError, "^d "):
+                _SCRIPT["_check_prefetch"](previous, current, groups)
+        with self.assertRaisesRegex(RuntimeError, "CPU prefetch groups"):
+            _SCRIPT["_check_prefetch"](previous, {}, groups)
+
+    def test_cpu_prefetch_coverage_requires_h2d_and_staging_usage_by_each_follower(self):
+        check = _SCRIPT["_diagnostic_result"]
+        group = {"checked_bytes": dict.fromkeys("abcd", 1152), "current_hits_by_lane": [1]}
+        samples = [{"groups": {"a": group}, "target_d2h_bytes": group["checked_bytes"]}]
+        legacy = {layer: dict(callbacks=1, rows=2, fallbacks=0) for layer in "bcd"}
+        group["cpu_prefetch"] = legacy
+        self.assertEqual(check({}, samples)["cpu_prefetch"], legacy)
+        for cpu_rows, used in ((3, 0), (0, 3)):
+            counters = {
+                layer: dict(steps_seen=1, cpu_h2d_rows=3, consumed_staging_rows=3, fallback_rows=0) for layer in "bcd"
+            }
+            counters["d"].update(cpu_h2d_rows=cpu_rows, consumed_staging_rows=used, fallback_rows=3 - used)
+            group["cpu_prefetch"] = counters
+            with self.subTest(cpu_rows=cpu_rows, used=used), self.assertRaisesRegex(RuntimeError, "^d requires"):
+                check({}, samples)
 
     def test_current_kv_crosses_page_boundary_and_survives_tie_ordering(self):
         check = _SCRIPT["_check_current_rows"]
@@ -190,6 +429,14 @@ class TestGlm52Benchmark(unittest.TestCase):
         self.assertEqual(compare(baseline, ordered)["tpot_ratio"], 0.5)
         previous = dict(baseline, ordered=True)
         self.assertEqual(compare(previous, ordered, ordered_baseline=True)["tpot_ratio"], 0.5)
+        flags = dict(ordered_baseline=True, require_cpu_prefetch=True)
+        prefetched = dict(ordered, cpu_prefetch=True)
+        self.assertEqual(compare(previous, prefetched, **flags)["tpot_ratio"], 0.5)
+        for ref, test in ((previous, ordered), (prefetched, prefetched), (previous, dict(ordered, cpu_prefetch=False))):
+            with self.assertRaisesRegex(ValueError, "CPU prefetch"):
+                compare(ref, test, **flags)
+        with self.assertRaisesRegex(ValueError, "Mismatch"):
+            compare(previous, dict(prefetched, runs=[{"token_ids": [[3, 2, 1]]}]), **flags)
         with self.assertRaisesRegex(ValueError, "Expected baseline"):
             compare(previous, ordered)
         with self.assertRaisesRegex(ValueError, "Expected baseline"):

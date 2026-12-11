@@ -546,6 +546,7 @@ class AscendConfig:
             "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
             "hisparse_ordered_plan": false,
+            "hisparse_cpu_prefetch": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -682,6 +683,7 @@ class AscendConfig:
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
     hisparse_ordered_plan: bool = False
+    hisparse_cpu_prefetch: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -774,6 +776,8 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.hisparse_cpu_prefetch and not self.hisparse_ordered_plan:
+            raise ValueError("hisparse_cpu_prefetch requires hisparse_ordered_plan=True")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.

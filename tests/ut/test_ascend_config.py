@@ -2376,14 +2376,23 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @staticmethod
     def _init_sparse_li_config(
-        quant_description, *, indexer_kv_dtype="int8", native_int8_sparse=True, use_sparse=True, hisparse=False
+        quant_description,
+        *,
+        indexer_kv_dtype="int8",
+        native_int8_sparse=True,
+        use_sparse=True,
+        hisparse=False,
+        additional_config=None,
     ):
         """Derive a real AscendConfig from a delivered quant description."""
         profile = get_hardware_profile(AscendDeviceType.A3 if native_int8_sparse else AscendDeviceType.A5)
         vc = VllmConfig()
         vc.quant_config = SimpleNamespace(quant_description=quant_description)
         vc.attention_config.indexer_kv_dtype = indexer_kv_dtype
+        if additional_config is not None:
+            vc.additional_config = additional_config
         if hisparse:
+            vc.model_config.max_model_len = 8192
             vc.attention_config.hisparse_config = SimpleNamespace(eager_host_mirror=True)
         with (
             patch("vllm_ascend.ascend_config.get_current_hardware_profile", return_value=profile),
@@ -2391,6 +2400,26 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"),
         ):
             return init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.ascend_config.is_950", return_value=True)
+    def test_hisparse_cpu_prefetch_requires_ordered_decode(self, mock_is_950):
+        def build(**options):
+            return self._init_sparse_li_config(
+                {"model.layers.6.self_attn.indexer.quant_type": "FP8_DYNAMIC"},
+                indexer_kv_dtype="fp8",
+                native_int8_sparse=False,
+                hisparse=True,
+                additional_config=options,
+            )
+
+        self.assertIs(build(hisparse_ordered_plan=True).hisparse_cpu_prefetch, False)
+        self.assertIs(build(hisparse_cpu_prefetch="false").hisparse_cpu_prefetch, False)
+        self.assertIs(build(hisparse_ordered_plan=True, hisparse_cpu_prefetch=True).hisparse_cpu_prefetch, True)
+        with self.assertRaisesRegex(ValueError, "hisparse_cpu_prefetch requires hisparse_ordered_plan"):
+            build(hisparse_cpu_prefetch=True)
+        with self.assertRaisesRegex(ValidationError, "hisparse_cpu_prefetch"):
+            build(hisparse_ordered_plan=True, hisparse_cpu_prefetch="invalid")
 
     @_clean_up
     def test_hisparse_respects_fp8_indexer_recipe_across_projection_rollbacks(self):

@@ -263,11 +263,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         if self._ordered_qli:
             self.hisparse_cache.runtime.index_group._ascend_ordered = True
+            self.hisparse_cache.runtime.index_group._ascend_cpu_prefetch = get_ascend_config().hisparse_cpu_prefetch
             extension = self.vllm_config.parallel_config.worker_extension_cls
             if extension:
                 from vllm.utils.import_utils import resolve_obj_by_qualname
 
                 self._observe_plan = getattr(resolve_obj_by_qualname(extension), "observe_hisparse_plan", None)
+            self.hisparse_cache.runtime.index_group._ascend_measure_prefetch = self._observe_plan is not None
             logger.info_once("[hisparse] Ordered FP8 indexer and SparseKvPlan enabled.", scope="process")
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
@@ -460,6 +462,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
+        elif attn_metadata is not None and not attn_metadata.num_prefills and attn_metadata.num_decode_tokens:
+            ops = getattr(getattr(self.hisparse_cache, "runtime", None), "cache_ops", None)
+            if getattr(ops, "prefetch", None) is not None and ops.prefetch.active and ops.follower is not None:
+                ops.prefetch.stage(ops.follower)
         return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
@@ -780,6 +786,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 cache.runtime.cache_ops.ordered_inputs = (
                     None if metadata.num_prefills else (metadata.query_start_loc, metadata.seq_lens, cache.slot_mapping)
                 )
+                prefetch = getattr(cache.runtime.cache_ops, "prefetch", None)
+                if prefetch is not None:
+                    prefetch.active = not metadata.num_prefills and cache.prefetch_decode_group
                 if self._observe_plan and not metadata.num_prefills:
                     # Optional worker diagnostics capture device inputs before
                     # later groups and the drafter reuse their backing buffers.
@@ -801,6 +810,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],
             )
+            ops = cache.runtime.cache_ops
+            if getattr(ops, "prefetch", None) is not None and ops.prefetch.active and ops.follower is not None:
+                ops.prefetch.wait(ops.follower)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths

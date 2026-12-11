@@ -33,7 +33,8 @@
 ## Parameters
 
 The public call takes `starts`, the HiSparse resolver arguments in `args`,
-`attention_stride` and an optional pair `current_kv=(seq_lens, slot_mapping)`.
+`attention_stride`, an optional pair `current_kv=(seq_lens, slot_mapping)`
+and the optional keyword argument `prefetch_plan`.
 Ordered target decode always supplies this pair. Standalone calls without
 it use the Resident page table for all tokens. All tensors below reside on the same NPU except
 the CPU Host cache. Let `R` be the request count, `S` the number of state
@@ -145,3 +146,77 @@ from vllm_ascend.hisparse.ordered_plan import OrderedPlan
 plan = OrderedPlan(requests=3, capacity=8192, max_union_rows=4 * 2048, device=device)
 plan.resolve(starts, args, attention_stride=256, current_kv=(seq_lens, slot_mapping))
 ```
+
+## CPU prefetch reservation and selection
+
+An ordered leader can pass
+`prefetch_plan=(packets, control, ticket_id, count_dva, source_dva)` to
+`resolve`. The three packet arguments and control belong to the same worker as the
+two mapped descriptor addresses. In `_prepare`, request zero, tile zero
+attempts the reservation before SparseKvPlan runs. After SparseKvPlan,
+each `_publish` query program also writes its existing miss count and
+live physical Host IDs to the registered addresses if the reservation
+succeeded. Padded query rows write count zero. IDs beyond each row's live
+prefix and descriptors of a busy reservation retain their previous values.
+
+Next, on the same stream, call the leader's
+[`sparse_copy(..., signal=(control, mailbox_dva))`](hisparse_sparse_copy.md).
+One core stores the complete 64-bit message after all descriptor programs
+have finished, including when every miss count is zero. A busy reservation
+preserves the existing mailbox. These operations use the existing
+preparation, publication and leader-refill launches. With
+`prefetch_plan=None` the adapters compile out reservation and mapped stores.
+
+`reserve_prefetch` takes contiguous INT32 source rows `[Q, K]` and counts
+`[Q]`, persistent NPU snapshots with the same row layout, three UINT8
+staging packets, an INT64 control tensor `[3]` and a positive 32-bit
+ticket. Each packet starts with a 64-byte header. Its aligned UINT64
+completion word is at byte 32. A zero word means pending, 1 means the CPU
+successfully published the payload and 2 means the transfer failed.
+Initialize control and the headers to zero before the first use.
+
+On the current stream, one program checks whether this is the first
+reservation or the worker has finished its third packet. On success it
+clears all three ready flags, advances the epoch, and writes
+`(epoch << 32) | ticket` to `control[0]`. It sets `control[1]` to 1
+when it acquires the batch and 0 when the previous batch is still busy.
+The latter case preserves its message, packet headers and snapshots.
+A successful snapshot reservation also stores its ticket in `control[2]`.
+A second kernel copies the new counts and each row's live source prefix
+only for a successful reservation. The caller copies `control[2:3]` to
+the snapshot worker's mailbox after these descriptor writes.
+
+`reserve_prefetch_mapped(source, counts, packets, control, mailbox_dva,
+count_dva, source_dva, ticket_id)` publishes directly through three
+registered device virtual addresses when the caller already has a plan.
+The CPU owner retains an aligned
+UINT64 mailbox, INT32 counts `[Q]`, and contiguous INT32 IDs `[Q, K]`.
+An AIV uses the mapped device addresses, while the CPU observer reads its
+original Host storage. For up to four rows, one program reserves staging
+and stores each count and live prefix. Larger batches reserve first and
+then run one descriptor program per row. A separate single-program launch
+on the same stream publishes the complete 64-bit epoch and ticket after
+the descriptor kernel. A busy reservation leaves all three mapped
+destinations intact. Mapped publication preserves the snapshot worker's
+ticket in `control[2]`.
+
+The optional keyword arguments `compile_mode` and `cache_modifier`
+select the same descriptor and ticket store modes exercised by the
+visibility probe. Their defaults use the backend compiler and cache
+policy. The runtime must establish AIV write support and CPU visibility
+for the registered allocation and selected modes before binding the
+worker, and retain the allocation through graph and worker retirement.
+
+`select_prefetch_packet(packet, control, choice, totals, counts)` runs
+one program on the consuming stream before each follower's scatter. The
+worker publishes the completion word after its data transfer. The selector
+observes that word once and writes INT32 `choice=0` only for an active
+reservation with completion value 1. Otherwise it writes `choice=1` for MTE. Every scatter
+program uses that same choice even if the worker finishes during scatter.
+`totals[0]` counts selection calls. `totals[1]` and `totals[2]` count
+rows served by staging and MTE respectively. All counters are INT64.
+The counts reduction excludes padded elements past the current tensor extent.
+Serialize access to shared
+control, choices and counters across consuming layers and successive steps.
+
+In the interleaved layout the three packet arguments alias one allocation. One completion word then guards all three followers.

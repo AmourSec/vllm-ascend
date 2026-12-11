@@ -373,3 +373,214 @@ def test_short_selection_reads_replayed_boundaries_and_masks_padding():
         for row, count in enumerate(visible):
             expected[row, 0, :count] = torch.arange(count, dtype=torch.int32)
         torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
+
+
+def test_fused_prefetch_plan_and_leader_refill_on_graph_replay():
+    from vllm_ascend.hisparse.host_pool import allocate_mapped_host
+    from vllm_ascend.ops.triton.hisparse_sparse_copy import sparse_copy
+
+    width, capacity = 2, 4096
+    rows = _REQUESTS * width
+    device = torch.device("npu", torch.npu.current_device())
+    args = _buffers(rows, capacity, device)
+    plan = OrderedPlan(_REQUESTS, capacity, width * _K, device)
+    starts = torch.tensor([0, 1, 3, 4], dtype=torch.int32, device=device)
+    args["request_ids"].copy_(torch.tensor([0, 1, 1, 2, -1, -1], dtype=torch.int32))
+    source = [[s + 1] + [0] * (_COLUMNS - 1) for s in range(_REQUESTS)]
+    resident = [[0] * _COLUMNS for _ in range(_REQUESTS)]
+    hot = [[s] + [-1] * (capacity // _PAGE - 1) for s in range(_REQUESTS)]
+    for key, table in (("source_block_table", source), ("resident_block_table", resident), ("hot_block_table", hot)):
+        args[key].copy_(torch.tensor(table, dtype=torch.int32))
+    tags = [[-1] * capacity for _ in range(_REQUESTS)]
+    lru = [list(range(capacity)) for _ in range(_REQUESTS)]
+    args["lru_slots"].copy_(torch.tensor(lru, dtype=torch.int16))
+    slab = torch.empty((_REQUESTS, 2, _PAGE, 656), dtype=torch.int8, device=device)
+    args["hot_cache"] = slab[:, 1]
+    control = torch.zeros(3, dtype=torch.int64, device=device)
+    mailbox = torch.empty(1, dtype=torch.int64, device=device)
+    before_copy = torch.empty_like(mailbox)
+    packets = [torch.zeros(64, dtype=torch.uint8, device=device) for _ in range(3)]
+    ready = [p[32:40].view(torch.int64) for p in packets]
+    ticket = 17
+    saved_counts = torch.full((rows,), -1, dtype=torch.int32, device=device)
+    saved = torch.full((rows, _K), -1, dtype=torch.int32, device=device)
+    prefetch = (packets, control, ticket, saved_counts.data_ptr(), saved.data_ptr())
+    host = allocate_mapped_host(((_REQUESTS + 1) * _PAGE, 656), torch.int8, memfabric=True)
+    mapping = host._hisparse_registration
+    try:
+        args["host_cache"] = host
+        host.view(torch.uint8).random_(0, 256, generator=torch.Generator().manual_seed(19))
+
+        def forward():
+            plan.resolve(starts, args, _HMA_STRIDE, current_kv=None, prefetch_plan=prefetch)
+            before_copy.copy_(mailbox)
+            sparse_copy(
+                mapping,
+                host,
+                args["hot_cache"],
+                args["swap_host_physical_rows"],
+                args["swap_device_physical_rows"],
+                args["swap_counts"],
+                signal=(control, mailbox.data_ptr()),
+            )
+
+        with _plan_runner(forward, args, capture=True) as replay:
+            control.copy_(torch.tensor([0, 0, 91], dtype=torch.int64))
+            saved.fill_(-1)
+            expected_ids = torch.full((rows, _K), -1, dtype=torch.int32)
+            expected_counts = torch.full((rows,), -1, dtype=torch.int32)
+            epoch = 0
+            # An incomplete last packet keeps the first snapshot in use.
+            # Retire it with failure on a zero-miss step, then with success.
+            for step, (base, flags) in enumerate(((0, (1, 2, 0)), (20, (1, 2, 0)), (20, (1, 1, 2)), (40, (0, 0, 1)))):
+                for word, value in zip(ready, flags, strict=True):
+                    word.fill_(value)
+                mailbox.fill_(-9)
+                slab.fill_(-27)
+                args["stats"].zero_()
+                args["num_valid_rows"].fill_(4)
+                states = [-1 if step == 2 else 0, 1, 2]
+                args["request_state_indices"].copy_(torch.tensor(states, dtype=torch.int32))
+                logical = torch.full((rows, _K), -1, dtype=torch.int32)
+                queries = []
+                row = 0
+                for lanes in (([2, 4, 5],), ([7, 9], [3, 7, 10]), ([1, 9],)):
+                    chosen = []
+                    for lane in lanes:
+                        tokens = [base + t for t in lane]
+                        logical[row, : len(lane)] = torch.tensor(tokens, dtype=torch.int32)
+                        chosen.append((tokens, [False] * len(lane)))
+                        row += 1
+                    queries.append(chosen)
+                args["global_indices"].copy_(logical)
+                expected = _reference(queries, states, source, resident, hot, tags, lru, rows)
+                counts = expected["swap_counts"]
+                assert counts.sum().item() == (0 if step == 2 else 9)
+                replay()
+                _check_outputs(plan, args, expected, step)
+
+                active = step != 1
+                mask = torch.arange(_K) < counts[:, None]
+                src = expected["swap_host_physical_rows"][mask]
+                dst = expected["swap_device_physical_rows"][mask].long()
+                if active:
+                    epoch += 1
+                    expected_counts.copy_(counts)
+                    expected_ids[mask] = src
+                message = (epoch << 32) | ticket
+                assert before_copy.item() == -9
+                assert mailbox.item() == (message if active else -9)
+                assert control.cpu().tolist() == [message, int(active), 91]
+                assert [word.item() for word in ready] == ([0, 0, 0] if active else list(flags))
+                torch.testing.assert_close(saved_counts.cpu(), expected_counts)
+                torch.testing.assert_close(saved.cpu(), expected_ids)
+                expected_slab = torch.full(slab.shape, -27, dtype=torch.int8)
+                expected_slab[dst // _PAGE, 1, dst % _PAGE] = host[src.long()]
+                torch.testing.assert_close(slab.cpu(), expected_slab, rtol=0, atol=0)
+    finally:
+        mapping.close()
+
+
+@pytest.mark.parametrize("transport", ["snapshot", "mapped_small", "mapped_large"])
+def test_prefetch_reservation_preserves_busy_snapshots_and_selects_one_route_on_replay(transport):
+    from vllm_ascend.ops.triton.hisparse_plan import reserve_prefetch, reserve_prefetch_mapped, select_prefetch_packet
+
+    device = torch.device("npu", torch.npu.current_device())
+    rows = 5 if transport == "mapped_large" else 3
+    initial = [1] + [0] * (rows - 2) + [3]
+    updated = [0, 2] + [0] * (rows - 3) + [1]
+    source = torch.arange(rows * 32, dtype=torch.int32, device=device).view(rows, 32)
+    counts = torch.tensor(initial + [99], dtype=torch.int32, device=device)[:rows]
+    saved = torch.full_like(source, -1)
+    saved_counts = torch.full_like(counts, -1)
+    packets = [torch.zeros(128, dtype=torch.uint8, device=device) for _ in range(3)]
+    ready = [p[32:40].view(torch.int64) for p in packets]
+    status = packets[0][:4].view(torch.int32)
+    control = torch.zeros(3, dtype=torch.int64, device=device)
+    mailbox = torch.zeros(1, dtype=torch.int64, device=device)
+    totals = torch.zeros_like(control)
+    choice = torch.empty(1, dtype=torch.int32, device=device)
+    ticket = 17
+
+    def reserve():
+        if transport == "snapshot":
+            reserve_prefetch(source, counts, saved, saved_counts, packets, control, ticket)
+        else:
+            # Exercise the numeric-DVA kernel with independent device storage.
+            # The Host mapping probe checks visibility to a CPU observer.
+            reserve_prefetch_mapped(
+                source, counts, packets, control, mailbox.data_ptr(), saved_counts.data_ptr(), saved.data_ptr(), ticket
+            )
+
+    def select():
+        select_prefetch_packet(packets[0], control, choice, totals, counts)
+
+    reserve()
+    select()
+    torch.npu.synchronize()
+    reservation, selection = torch.npu.NPUGraph(), torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(reservation):
+            reserve()
+        with torch.npu.graph(selection):
+            select()
+        torch.npu.synchronize()
+        control.copy_(torch.tensor([0, 0, 91], dtype=torch.int64))
+        totals.zero_()
+        saved.fill_(-1)
+        ready[0].fill_(7)
+        reservation.replay()
+        first = (1 << 32) | ticket
+        snapshot_ticket = first if transport == "snapshot" else 91
+        assert control.cpu().tolist() == [first, 1, snapshot_ticket]
+        if transport != "snapshot":
+            assert mailbox.item() == first
+            mailbox.fill_(77)  # Detect any store to the mailbox on a busy replay.
+        assert [r.item() for r in ready] == [0, 0, 0]
+        expected = torch.full(source.shape, -1, dtype=torch.int32)
+        expected[0, 0] = 0
+        last_base = (rows - 1) * 32
+        expected[-1, :3] = torch.arange(last_base, last_base + 3, dtype=torch.int32)
+        torch.testing.assert_close(saved.cpu(), expected)
+        assert saved_counts.cpu().tolist() == initial
+
+        def check_route(route, accumulated):
+            selection.replay()
+            assert choice.item() == route
+            assert totals.cpu().tolist() == accumulated
+
+        check_route(1, [1, 0, 4])  # Active batch, first packet still in flight.
+        ready[0].fill_(2)
+        check_route(1, [2, 0, 8])  # Failed publication, even though status is zero.
+        status.fill_(1 << 24)  # This field belongs to the blocking API.
+        ready[0].fill_(1)
+        check_route(0, [3, 4, 8])
+
+        source.add_(100)
+        counts.copy_(torch.tensor(updated, dtype=torch.int32))
+        reservation.replay()  # Third packet is still busy.
+        assert control.cpu().tolist() == [first, 0, snapshot_ticket]
+        if transport != "snapshot":
+            assert mailbox.item() == 77
+        assert ready[0].item() == 1
+        torch.testing.assert_close(saved.cpu(), expected)
+        assert saved_counts.cpu().tolist() == initial
+        check_route(1, [4, 4, 11])  # Current counts, even though the old packet is ready.
+
+        ready[2].fill_(2)  # Completing the last packet with failure also retires the batch.
+        reservation.replay()
+        second = (2 << 32) | ticket
+        assert control.cpu().tolist() == [second, 1, second if transport == "snapshot" else 91]
+        if transport != "snapshot":
+            assert mailbox.item() == second
+        assert [r.item() for r in ready] == [0, 0, 0]
+        expected[1, :2] = torch.tensor([132, 133], dtype=torch.int32)
+        expected[-1, 0] = last_base + 100
+        torch.testing.assert_close(saved.cpu(), expected)
+        assert saved_counts.cpu().tolist() == updated
+        ready[0].fill_(1)
+        check_route(0, [5, 7, 11])
+    finally:
+        torch.npu.synchronize()
+        selection.reset()
+        reservation.reset()

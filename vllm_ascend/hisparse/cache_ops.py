@@ -139,6 +139,9 @@ class HiSparseNPUOps:
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         self.ordered_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self.prefetch = None
+        self._leader_signal = None
+        self.follower: int | None = None
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
@@ -270,10 +273,29 @@ class HiSparseNPUOps:
         During replay, external tensors remain owned by the runtime/workspace.
         Callers must destroy graphs before releasing or rebinding those owners.
         """
+        self._leader_signal = None
         if self.ordered_inputs is not None:
             if workspace.ordered is None:
                 raise RuntimeError("Ordered HiSparse workspace was not prepared before capture")
             starts, lengths, slots = self.ordered_inputs
+            if (
+                self.prefetch is not None
+                and self.prefetch.active
+                and self.follower is None
+                and arguments.get("swap_counts") is not None
+            ):
+                plan = self.prefetch.prepare_plan(
+                    arguments["swap_host_physical_rows"],
+                    arguments["swap_device_physical_rows"],
+                    arguments["swap_counts"],
+                )
+                if plan is not None:
+                    workspace.ordered.resolve(
+                        starts, arguments, self.attention_block_stride, current_kv=(lengths, slots), prefetch_plan=plan
+                    )
+                    storage = self.prefetch.storage
+                    self._leader_signal = storage.control, storage.mapped_dvas[0]
+                    return
             workspace.ordered.resolve(starts, arguments, self.attention_block_stride, current_kv=(lengths, slots))
             return
         rows, topk = arguments["global_indices"].shape
@@ -314,6 +336,24 @@ class HiSparseNPUOps:
         if self.workspace is not None and self.workspace.ordered is not None:
             from vllm_ascend.ops.triton.hisparse_sparse_copy import sparse_copy
 
+            signal, self._leader_signal = self._leader_signal, None
+            if self.prefetch is not None and self.prefetch.active:
+                if self.follower is not None:
+                    # Core stages the whole group during the leader's call.
+                    # The follower joins its transfer only at its actual SFA.
+                    return
+                if signal is not None:
+                    # Core recreates these views on the same group copy stream between
+                    # resolving the indices and refilling the leader's KV rows.
+                    actual = miss_global_indices, miss_hot_indices, miss_counts
+                    if any(
+                        a is not b and (a.data_ptr() != b.data_ptr() or a.shape != b.shape)
+                        for a, b in zip(actual, self.prefetch.pending)
+                    ):
+                        raise RuntimeError("HiSparse leader refill descriptors differ from the preceding ordered plan")
+                    sparse_copy(self.host_mapping, host_cache, hot_cache, *actual, signal=signal)
+                    return
+                self.prefetch.start(miss_global_indices, miss_hot_indices, miss_counts)
             sparse_copy(self.host_mapping, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts)
             return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
