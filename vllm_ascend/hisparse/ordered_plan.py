@@ -50,7 +50,7 @@ class OrderedPlan:
         self.resident_rows = full((rows,))
         self.table = full((rows, capacity // 128))
 
-    def resolve(self, starts, args, attention_stride):
+    def resolve(self, starts, args, attention_stride, current_kv=None):
         requests = min(starts.numel() - 1, self.identities.numel(), args["global_indices"].shape[0])
         if (
             requests <= 0
@@ -67,8 +67,18 @@ class OrderedPlan:
             or not starts.is_contiguous()
         ):
             raise ValueError("Ordered HiSparse requires 128-token pages, contiguous int32 offsets and 2048 columns")
+        if current_kv is not None:
+            lengths, slots = current_kv
+            if (
+                lengths.numel() < requests
+                or slots.numel() < args["global_indices"].size(0)
+                or lengths.dtype != torch.int32
+                or slots.dtype not in (torch.int32, torch.int64)
+                or any(t.device != starts.device or t.ndim != 1 or not t.is_contiguous() for t in current_kv)
+            ):
+                raise ValueError("Expected live int32 lengths and contiguous Resident write slots for every query")
         rows = requests * self.width
-        prepare_ordered(self, starts, args, requests)
+        prepare_ordered(self, starts, args, requests, current_kv)
         self.op(
             self.identities[:requests],
             self.packed[:rows],

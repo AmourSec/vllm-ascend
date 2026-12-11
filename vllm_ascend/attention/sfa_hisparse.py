@@ -218,6 +218,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
     _ordered_qli: bool = False
+    _observe_plan = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -262,6 +263,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         if self._ordered_qli:
             self.hisparse_cache.runtime.index_group._ascend_ordered = True
+            extension = self.vllm_config.parallel_config.worker_extension_cls
+            if extension:
+                from vllm.utils.import_utils import resolve_obj_by_qualname
+
+                self._observe_plan = getattr(resolve_obj_by_qualname(extension), "observe_hisparse_plan", None)
             logger.info_once("[hisparse] Ordered FP8 indexer and SparseKvPlan enabled.", scope="process")
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
@@ -768,9 +774,23 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if num_decode:
             assert cache.source_block_table is not None
             if self._ordered_qli:
-                # The leader launches the resolver on Core's copy stream. Keep
-                # the live device boundaries for variable-width verification.
-                cache.runtime.cache_ops.ordered_starts = None if metadata.num_prefills else metadata.query_start_loc
+                # The writer and Core's Host mirror both use these Resident
+                # slots. Each group member writes its own payload at the same
+                # row before consuming the leader's shared physical indices.
+                cache.runtime.cache_ops.ordered_inputs = (
+                    None if metadata.num_prefills else (metadata.query_start_loc, metadata.seq_lens, cache.slot_mapping)
+                )
+                if self._observe_plan and not metadata.num_prefills:
+                    # Optional worker diagnostics capture device inputs before
+                    # later groups and the drafter reuse their backing buffers.
+                    self._observe_plan(
+                        cache.runtime.cache_ops.workspace.ordered,
+                        metadata.query_start_loc,
+                        metadata.seq_lens,
+                        cache.slot_mapping,
+                        cache.mirror_slot_mapping,
+                        logical[:num_decode],
+                    )
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.

@@ -1043,6 +1043,44 @@ def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
     assert metadata.prefill_valid_token_mask is None
 
 
+def test_ordered_leader_passes_live_writer_slots_and_clears_them_for_mixed_batches(prefill_mask_builder):
+    calls = []
+
+    def resolve(starts, args, stride, current_kv):
+        calls.append((starts, stride, *current_kv))
+
+    workspace = NS(ordered=NS(resolve=resolve))
+    ops = hisparse_ops.HiSparseNPUOps(None, workspace, attention_block_stride=256)
+    slots = torch.tensor([510, 511, 256, 257], dtype=torch.int64)
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.index_group_index = 0
+    impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
+    impl.enable_sparse_sfa_c8 = False
+    impl._ordered_qli = True
+    impl._attention_physical = lambda query, *args, **kwargs: query
+    impl._try_c8_resident_prefill = lambda query, *args: query
+    impl.hisparse_cache = NS(
+        slot_mapping=slots,
+        mirror_slot_mapping=slots + 1024,
+        source_block_table=torch.ones((2, 3), dtype=torch.int32),
+        runtime=NS(cache_ops=ops),
+        swap_in=lambda *args, **kwargs: ops._resolve(workspace, {}) if ops.ordered_inputs is not None else None,
+    )
+    query = torch.zeros((4, 1, 4))
+    logical = torch.full((4, 2048), -1, dtype=torch.int32)
+    target = prefill_mask_builder([0, 4], 4, num_decodes=1)
+    target.num_decode_tokens = 4
+    target.seq_lens.fill_(258)
+    target.slot_mapping = slots + 2048
+    impl._execute_sparse_flash_attention_process(query, None, None, logical, target, None, None)
+    ((starts, stride, lengths, mapping),) = calls
+    assert starts is target.query_start_loc and lengths is target.seq_lens
+    assert stride == 256 and mapping is slots
+    mixed = prefill_mask_builder([0, 1, 4], 4, num_decodes=1)
+    impl._execute_sparse_flash_attention_process(query, None, None, logical, mixed, None, None)
+    assert ops.ordered_inputs is None and len(calls) == 1
+
+
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
 def test_c8_packing_preserves_opaque_rope_scale_and_nan_payloads(dtype):
     rows = 3

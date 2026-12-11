@@ -138,7 +138,7 @@ class HiSparseNPUOps:
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
-        self.ordered_starts: torch.Tensor | None = None
+        self.ordered_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
@@ -270,10 +270,11 @@ class HiSparseNPUOps:
         During replay, external tensors remain owned by the runtime/workspace.
         Callers must destroy graphs before releasing or rebinding those owners.
         """
-        if self.ordered_starts is not None:
+        if self.ordered_inputs is not None:
             if workspace.ordered is None:
                 raise RuntimeError("Ordered HiSparse workspace was not prepared before capture")
-            workspace.ordered.resolve(self.ordered_starts, arguments, self.attention_block_stride)
+            starts, lengths, slots = self.ordered_inputs
+            workspace.ordered.resolve(starts, arguments, self.attention_block_stride, current_kv=(lengths, slots))
             return
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)

@@ -16,7 +16,8 @@
   `t` to row `p = table[row, t // P] * P + t % P`. SFA reads that row at
   `(p // P) * attention_stride + p % P`, including gaps between HMA pages.
 - The **algorithm** expects increasing logical token IDs after removing the
-  tag. `_prepare` routes Resident tokens directly to device
+  tag. `_prepare` first resolves the current verification span from the
+  actual KV write slots. It routes older Resident tokens directly to device
   rows, stably packs the remaining valid Host tokens for SparseKvPlan, and
   saves each column's route. It validates retained logical tokens against
   the current Host page table and Core's physical tags, then imports the
@@ -32,7 +33,9 @@
 ## Parameters
 
 The public call takes `starts`, the HiSparse resolver arguments in `args`,
-and `attention_stride`. All tensors below reside on the same NPU except
+`attention_stride` and an optional pair `current_kv=(seq_lens, slot_mapping)`.
+Ordered target decode always supplies this pair. Standalone calls without
+it use the Resident page table for all tokens. All tensors below reside on the same NPU except
 the CPU Host cache. Let `R` be the request count, `S` the number of state
 slots, `Q` the number of input rows including graph padding, `K = 2048`,
 `W` the maximum rows per request and `C` the Hot capacity per state.
@@ -40,6 +43,8 @@ slots, `Q` the number of input rows including graph padding, `K = 2048`,
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `starts` | Input | Cumulative query offsets starting at zero | INT32 | Contiguous `[R + 1]` |
+| `seq_lens` | Input | Live sequence lengths including this verification span | INT32 | Contiguous `[R]` |
+| `slot_mapping` | Input | Resident row IDs used by the KV writer | INT32 or INT64 | Contiguous, at least `Q` elements |
 | `global_indices` | Input | Causally valid ordered QLI indices with optional tie tags and trailing `-1` | INT32 | `[Q, K]`, dense columns |
 | `num_valid_rows` | Input | Device limit excluding padded rows | INT32 | One element |
 | `request_ids` | Input | Request for each input row | INT32 | `[Q]` |
@@ -57,6 +62,15 @@ slots, `Q` the number of input rows including graph padding, `K = 2048`,
 | `stats` | Input/Output | Accumulates Host references served without refill and unique misses | INT64 | Contiguous `[2]` |
 
 ## Constraints
+
+- For a request with valid flattened query rows `[a, b)`, the first new
+  position is `p = seq_lens[r] - (b - a)`. Query lane `j` can use
+  `slot_mapping[a + t - p]` for `p <= t <= p + j`. Future positions and
+  invalid write slots produce holes. No token at or after `p` enters the
+  plan, even if its Host page exists. Slot IDs can jump at page boundaries.
+  Use the device row bound to exclude padding and recompute `p` on every
+  replay after speculative rollback. Core mirrors the same Resident rows
+  to each layer's Host cache according to its existing D2H policy.
 
 - Set `C` to 4096 for `W` of 1 or 2, 8192 for 3 or 4, and 16384 for
   5 through 8. Logical IDs must be below `2**20`. Each active request
@@ -98,7 +112,9 @@ inclusive scan with weights 65536 for above-cutoff entries, 1 for ties and
 0 for holes. The high and low 16 bits give the two prefix counts because
 each row has at most 2048 selections.
 
-The kernels specialize on `W`, `C`, `K` and page size. Row counts and
+The kernels specialize on `W`, `C`, `K`, page size and the presence and
+dtype of Resident write slots. A single-row request broadcasts one slot,
+while verification gathers from the live slot mapping. Row counts and
 state counts use `do_not_specialize`. Publication also suppresses alignment
 specialization on output views sliced for speculative steps.
 
@@ -108,7 +124,9 @@ Install the SparseKvPlan vendor library and its `cann_ops_transformer_sparsekvpl
 wheel on Ascend 950. The single-card test compares all integer outputs with
 an independent CPU reference exactly. It covers tagged and untagged inputs,
 variable widths, shuffled pages, request reordering, cold and warm steps,
-invalidation, missing pages, HMA strides and ACL graph replay.
+invalidation, missing pages, HMA strides and ACL graph replay. The current
+KV cases also cover stale Resident pages, a partially accepted crossing
+of a page boundary, overwritten lanes and valid-looking padded slots.
 
 ```bash
 python -m pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_ordered_plan.py
@@ -125,5 +143,5 @@ the SFA sequence becomes `[4, 8, 2, -1, ...]`.
 from vllm_ascend.hisparse.ordered_plan import OrderedPlan
 
 plan = OrderedPlan(requests=3, capacity=8192, max_union_rows=4 * 2048, device=device)
-plan.resolve(starts, args, attention_stride=256)
+plan.resolve(starts, args, attention_stride=256, current_kv=(seq_lens, slot_mapping))
 ```

@@ -57,12 +57,21 @@ def main():
         args["stats"].zero_()
         args["max_union_rows"] = width * 2048
 
-        def table(n):
-            return torch.arange(1, requests * n + 1).view(requests, n).tolist()
+        def table(n, first=1):
+            return torch.arange(first, requests * n + first).view(requests, n).tolist()
 
         fixtures["_set_batch"](
-            args, starts, list(range(requests)), [width] * requests, table(48), table(capacity // 128), None
+            args, starts, list(range(requests)), [width] * requests, table(48), table(capacity // 128, 8), None
         )
+        # The fixture selects the current query at 5000 + lane. Provide
+        # both the regular Resident page and the equivalent writer's slot
+        # so the two configurations have identical physical outputs.
+        page, offset = divmod(5000, 128)
+        resident = torch.arange(1, requests + 1, dtype=torch.int32, device=device)
+        args["resident_block_table"][:, page] = resident
+        slots = resident[:, None] * 128 + offset + torch.arange(width, dtype=torch.int32, device=device)
+        lengths = torch.full_like(resident, 5000 + width)
+        current_kv = lengths, slots.flatten()
         ws = ResolverWorkspace(rows, capacity, width * 2048, device, max_topk=2048, ordered_requests=requests)
         plan = ws.ordered
         native = HiSparseNPUOps(None, ws, attention_block_stride=256)
@@ -74,6 +83,9 @@ def main():
         if (plan.scratch[:rows].cpu() < 0).any() or args["swap_counts"].cpu().any():
             raise RuntimeError("Expected a valid, fully cached batch after warmup")
         physical = args["attention_indices"].cpu()
+        times["write_slots_us"] = measure(partial(plan.resolve, starts, args, 256, current_kv=current_kv))
+        torch.testing.assert_close(physical, args["attention_indices"].cpu(), rtol=0, atol=0)
+        times["prepare_slots_us"] = measure(partial(prepare_ordered, plan, starts, args, requests, current_kv))
         times["native_us"] = measure(partial(native._resolve, ws, args))
         torch.testing.assert_close(physical, args["attention_indices"].cpu(), rtol=0, atol=0)
         print(json.dumps({"requests": requests, "width": width, **times}), flush=True)
