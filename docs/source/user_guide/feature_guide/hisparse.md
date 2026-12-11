@@ -65,6 +65,42 @@ For native C8 on 950PR&950DT Products, replace the two dtype options with:
 --attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}'
 ```
 
+With `indexer_kv_dtype="fp8"`, HiSparse checks the checkpoint for per-layer
+`indexer.quant_type="FP8_DYNAMIC"` entries. If present, only those layers
+use FP8 indexer keys and FP32 scales. The other indexers retain the model
+dtype, even when their query projection uses MXFP8 weights. This applies
+to both native and ordered decode. Checkpoints without these entries keep
+their existing dtype selection.
+
+### Ordered decode
+
+On Ascend 950, set `--additional-config '{"hisparse_ordered_plan":true}'`
+alongside the FP8 indexer, `HiSparseConnector` and its `memfabric` transfer
+backend. Use 128-token pages, top-k 2048, PCP, DCP and PP size one, and a model
+length of at most 1,048,576. Set `hisparse_config.device_buffer_size` to
+4096 for one or two verification rows per request, 8192 for three or four,
+or 16384 for five to eight. This feature defaults to off.
+
+The FP8 group leader selects positions in order and creates a single
+SparseKvPlan for the group. Each layer reads its own compact list of missed
+rows through the registered Host mapping. The resolver restores the native
+cutoff-tie order before SFA. Prefill, mixed batches, draft layers and BF16
+indexers retain their standard selection and residency paths.
+
+Build the plugin's V2 indexer and metadata operator together with the
+matching PyTorch extension. Activate the `sparsekvplan` vendor and install
+its Python package as described in the
+[reproduction guide](../../../../benchmarks/hisparse/README.md).
+To compare the FP8 ordered indexer with native A5 QLI V2, run
+`python benchmarks/hisparse/benchmark_ordered_qli.py --device 0 --heads 32`.
+Use the checkpoint's `index_n_heads` value for `--heads`. The benchmark
+checks every row against a CPU reference, including cutoff ties, causal
+visibility and padding. It reports NPU graph replay times in microseconds
+and exits with an error if any tested shape has higher median latency.
+Pass `--eager` to measure the direct calls.
+
+### INT8 KV cache
+
 For A2/A3 INT8 C8, use a compatible INT8 KV model and replace the two dtype
 options with:
 

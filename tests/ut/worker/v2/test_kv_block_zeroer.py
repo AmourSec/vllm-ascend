@@ -127,3 +127,16 @@ def _group(names):
         kv_cache_group_id: int
 
     return Group(object(), names, 0)
+
+
+def test_hisparse_zeroer_keeps_interleaved_indexer_pages_separate(zeroer_factory):
+    cls, parent = zeroer_factory
+    dense = torch.ones(7, 128, 1, 128, dtype=torch.bfloat16)
+    layer = SimpleNamespace(kv_cache=(dense,), hisparse_block_stride=3)
+    cls(torch.device("cpu"), [_group(["indexer"])], [128], {"indexer": layer}, 3)
+    view = parent.call_args.kwargs["static_forward_context"]["indexer"].kv_cache
+    assert view.shape[0] == 3
+    view[1].zero_()
+    assert dense[3].count_nonzero() == 0
+    assert dense.count_nonzero() == 6 * dense[0].numel()
+    assert layer.kv_cache[0] is dense

@@ -175,6 +175,7 @@ class MappedHostTensor:
         device_index = torch.npu.current_device()
         self.device = torch.device("npu", device_index)
         self.closed = False
+        self.is_memfabric = memfabric_device_ptr is not None
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
         if memfabric_device_ptr is not None:
@@ -370,7 +371,10 @@ def install() -> None:
         if isinstance(backend, AscendHiSparseBackend):
             config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
             transfer = config.kv_transfer_config if config is not None else None
-            payload = allocate_mapped_host((size,), torch.int8, memfabric=_uses_memfabric(transfer))
+            # The ordered-plan copy kernel consumes the MemFabric DVA of the
+            # existing Host mirror. Do not create a second arena per layer.
+            ordered = getattr(ascend_config._ASCEND_CONFIG, "hisparse_ordered_plan", False)
+            payload = allocate_mapped_host((size,), torch.int8, memfabric=ordered or _uses_memfabric(transfer))
             registration = payload._hisparse_registration
             registered = registration.tensor.view(torch.int8)
             registered._hisparse_registration = registration

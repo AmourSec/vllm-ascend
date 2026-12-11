@@ -239,6 +239,7 @@ class AscendSFAIndexerMetadata:
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
+    ordered_qli_inputs: QLIMetadata | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
 
@@ -1349,6 +1350,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._qli_metadata_buffers = (
             QLIMetadataBuffers(qli_config, self._max_num_reqs) if qli_config is not None else None
         )
+        self._build_ordered_qli = (
+            qli_config is not None and qli_config.quant_mode == 1 and get_ascend_config().hisparse_ordered_plan is True
+        )
         self.use_dcp = enable_sfa_dcp_replicated_indexer(vllm_config) and not self.use_sharded_dcp
         if not (self.use_dcp or (self.use_sharded_dcp and self.use_pcp)):
             return
@@ -1932,12 +1936,25 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         if self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
-            metadata.qli_inputs = self._qli_metadata_buffers.build(
-                buffer_key,
-                query_start_loc,
-                actual_seq_lengths_key,
-                DeviceOperator.get_indexer_metadata_op(),
-            )
+            if (
+                getattr(self, "_build_ordered_qli", False)
+                and common_attn_metadata.max_query_len <= self.decode_threshold
+            ):
+                # The plugin and CANN use different metadata layouts. Keep
+                # separate graph-stable storage, shared by all FP8 layers.
+                metadata.ordered_qli_inputs = self._qli_metadata_buffers.build(
+                    ("ordered", buffer_key),
+                    query_start_loc,
+                    actual_seq_lengths_key,
+                    torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata,
+                )
+            else:
+                metadata.qli_inputs = self._qli_metadata_buffers.build(
+                    buffer_key,
+                    query_start_loc,
+                    actual_seq_lengths_key,
+                    DeviceOperator.get_indexer_metadata_op(),
+                )
         if self._device_metadata_enabled and kv_gather_block_ids is None:
             self._defer_local_qli_metadata(metadata)
         return metadata

@@ -2374,6 +2374,39 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.4.self_attn.indexer.k_cache"))
 
+    @staticmethod
+    def _init_sparse_li_config(
+        quant_description, *, indexer_kv_dtype="int8", native_int8_sparse=True, use_sparse=True, hisparse=False
+    ):
+        """Derive a real AscendConfig from a delivered quant description."""
+        profile = get_hardware_profile(AscendDeviceType.A3 if native_int8_sparse else AscendDeviceType.A5)
+        vc = VllmConfig()
+        vc.quant_config = SimpleNamespace(quant_description=quant_description)
+        vc.attention_config.indexer_kv_dtype = indexer_kv_dtype
+        if hisparse:
+            vc.attention_config.hisparse_config = SimpleNamespace(eager_host_mirror=True)
+        with (
+            patch("vllm_ascend.ascend_config.get_current_hardware_profile", return_value=profile),
+            patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=use_sparse),
+            patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"),
+        ):
+            return init_ascend_config(vc)
+
+    @_clean_up
+    def test_hisparse_respects_fp8_indexer_recipe_across_projection_rollbacks(self):
+        projection = {"model.layers.0.self_attn.indexer.wq_b.weight": "W8A8_MXFP8"}
+        mixed = {**projection, "model.layers.6.self_attn.indexer.quant_type": "FP8_DYNAMIC"}
+        for recipe, hisparse, expected in ((mixed, True, {6}), (projection, True, {0}), (mixed, False, {0})):
+            with self.subTest(recipe=recipe, hisparse=hisparse):
+                config = self._init_sparse_li_config(
+                    recipe, indexer_kv_dtype="fp8", native_int8_sparse=False, hisparse=hisparse
+                )
+                for layer in (0, 6, 11):
+                    self.assertEqual(
+                        config.is_sparse_li_c8_layer(f"model.layers.{layer}.self_attn.indexer.k_cache"),
+                        layer in expected,
+                    )
+
     @_clean_up
     @patch("vllm_ascend.utils.model_uses_sfa_sparse", return_value=True)
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
