@@ -981,6 +981,37 @@ def test_builder_prepares_qli_after_lengths_and_refreshes_each_step(monkeypatch,
     assert op.call_count == 2
 
 
+def test_ordered_qli_refreshes_its_own_graph_buffers(monkeypatch):
+    builder = _make_builder()
+    builder._qli_metadata_buffers = QLIMetadataBuffers(QLIMetadataConfig(32, 128, 1), 4)
+    builder._build_ordered_qli = True
+
+    def producer(size):
+        def build(**kwargs):
+            out = torch.zeros(size, dtype=torch.int32)
+            out[:2].copy_(kwargs["seqused_k"])
+            return out
+
+        return build
+
+    monkeypatch.setattr(indexer_module.DeviceOperator, "get_indexer_metadata_op", lambda: producer(2048))
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", producer(1024), raising=False)
+    monkeypatch.setattr(indexer_module, "get_cos_and_sin_mla", lambda *a, **kw: (torch.zeros(5, 1, 1, 8),) * 2)
+    common = _make_common_metadata()
+    builder.decode_threshold = 2
+    first = builder.build(0, common)
+    assert first.qli_inputs is None
+    assert first.ordered_qli_inputs.metadata.numel() == 1024
+    mixed = builder.build(0, common.replace(max_query_len=3))
+    assert mixed.ordered_qli_inputs is None
+    assert mixed.qli_inputs.metadata.numel() == 2048
+    common.seq_lens.add_(3)
+    second = builder.build(0, common)
+    out = first.ordered_qli_inputs.metadata
+    assert out.data_ptr() == second.ordered_qli_inputs.metadata.data_ptr()
+    torch.testing.assert_close(out[:2], common.seq_lens[:2].to(torch.int32))
+
+
 @pytest.mark.parametrize("topk", [1024, 2048])
 def test_a5_builder_metadata_contract_from_cache_spec(topk):
     spec = AscendSFAIndexerCacheSpec(

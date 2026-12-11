@@ -425,18 +425,19 @@ def test_private_host_allocator_keeps_other_backends_on_core_path(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "connector, transfer_backend, active_config, nested, expected",
+    "connector, transfer_backend, active_config, nested, ordered, expected",
     [
-        ("HiSparseConnector", "memfabric", True, False, True),
-        ("HiSparseConnector", "memfabric", False, False, True),
-        ("HiSparseConnector", "memfabric", False, True, True),
-        ("HiSparseConnector", None, False, False, False),
-        ("MooncakeConnectorV2", "memfabric", False, True, False),
-        ("MooncakeConnectorV2", "memfabric", False, False, False),
+        ("HiSparseConnector", "memfabric", True, False, False, True),
+        ("HiSparseConnector", "memfabric", False, False, False, True),
+        ("HiSparseConnector", "memfabric", False, True, False, True),
+        ("HiSparseConnector", None, False, False, False, False),
+        ("HiSparseConnector", None, False, False, True, True),
+        ("MooncakeConnectorV2", "memfabric", False, True, False, False),
+        ("MooncakeConnectorV2", "memfabric", False, False, False, False),
     ],
 )
 def test_private_host_allocator_selects_explicit_memfabric(
-    monkeypatch, connector, transfer_backend, active_config, nested, expected
+    monkeypatch, connector, transfer_backend, active_config, nested, ordered, expected
 ):
     from vllm import config
     from vllm.v1.hisparse import backend as core_backend
@@ -453,6 +454,7 @@ def test_private_host_allocator_selects_explicit_memfabric(
     vllm_config = NS(kv_transfer_config=transfer)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: vllm_config if active_config else None)
     monkeypatch.setattr(ascend_config, "_INIT_VLLM_CONFIG", None if active_config else vllm_config)
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", NS(hisparse_ordered_plan=ordered))
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", runtime.allocate_pinned_host_pool)
     allocation = torch.empty(32, dtype=torch.int8)
@@ -508,6 +510,7 @@ def test_memfabric_host_pool_releases_arena(monkeypatch, device_address, legacy)
     else:
         tensor = host_pool.allocate_mapped_host((128,), torch.uint8, memfabric=True)
         mapping = tensor._hisparse_registration
+        assert mapping.is_memfabric
         assert mapping.address_of(tensor[16:]) == device_address + 16
         if legacy:
             with pytest.raises(RuntimeError, match="one HiSparse Host pool"):
@@ -816,7 +819,9 @@ def registered_kv_cache_specs():
         kv_cache_spec_registry._REGISTRY_ROLE_MANAGERS.update(role_managers)
 
 
-def _plan_hisparse_c8_allocation(monkeypatch, *, block_size: int, num_layers: int, use_c8_indexer: bool):
+def _plan_hisparse_c8_allocation(
+    monkeypatch, *, block_size: int, num_layers: int, use_c8_indexer: bool, mixed_indexer: bool = False
+):
     vllm_config = NS(
         attention_config=NS(hisparse_config=NS(device_buffer_size=None, eager_host_mirror=True)),
         cache_config=NS(
@@ -874,6 +879,14 @@ def _plan_hisparse_c8_allocation(monkeypatch, *, block_size: int, num_layers: in
     for idx in range(num_layers):
         raw_specs[f"layer_{idx}.attn"] = source_spec
         raw_specs[f"layer_{idx}.indexer"] = indexer_spec
+    if mixed_indexer:
+        raw_specs["layer_0.indexer"] = AscendSFAIndexerCacheSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            cache_role=SparseCacheRole.INDEXER,
+        )
     backend = NS(get_supported_kernel_block_sizes=lambda _spec=None: [block_size])
     attn_layers = {name: NS(get_attn_backend=lambda: backend) for name in raw_specs}
 
@@ -902,6 +915,21 @@ def _plan_hisparse_c8_allocation(monkeypatch, *, block_size: int, num_layers: in
             vllm_config, groups, num_blocks=available_memory // bytes_per_block, host_budget=host_budget
         )
     return aligned, groups, kv_cache_config
+
+
+@pytest.mark.usefixtures("registered_kv_cache_specs")
+def test_hisparse_mixed_indexer_page_layout(monkeypatch):
+    _, groups, kv_cache_config = _plan_hisparse_c8_allocation(
+        monkeypatch, block_size=128, num_layers=2, use_c8_indexer=True, mixed_indexer=True
+    )
+    specs = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
+    bf16, fp8 = specs["layer_0.indexer"], specs["layer_1.indexer"]
+    assert (bf16.dtype, bf16.page_size_bytes) == (torch.bfloat16, 128 * 256)
+    assert (fp8.dtype, fp8.page_size_bytes) == (torch.float8_e4m3fn, 128 * 132)
+    strides = {tensor.block_stride for tensor in kv_cache_config.kv_cache_tensors if not tensor.host_resident}
+    (stride,) = strides
+    assert stride >= bf16.page_size_bytes + fp8.page_size_bytes
+    assert stride % bf16.page_size_bytes == stride % C8_ROW_BYTES == 0
 
 
 @pytest.mark.usefixtures("registered_kv_cache_specs")

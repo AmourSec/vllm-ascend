@@ -46,7 +46,14 @@ class ResolverWorkspace:
     """Fixed scratch shared by one index group on its ordered copy stream."""
 
     def __init__(
-        self, max_rows: int, hot_size: int, max_union_rows: int, device: torch.device, *, max_topk: int | None = None
+        self,
+        max_rows: int,
+        hot_size: int,
+        max_union_rows: int,
+        device: torch.device,
+        *,
+        max_topk: int | None = None,
+        ordered_requests: int = 0,
     ) -> None:
         if not 0 < max_union_rows <= hot_size <= 32768 or max_rows <= 0:
             raise ValueError("HiSparse requires 0 < union <= hot_size <= 32768 and positive max_rows")
@@ -56,6 +63,11 @@ class ResolverWorkspace:
         self.max_topk = hot_size if max_topk is None else max_topk
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
+        self.ordered = None
+        if ordered_requests:
+            from vllm_ascend.hisparse.ordered_plan import OrderedPlan
+
+            self.ordered = OrderedPlan(ordered_requests, hot_size, max_union_rows, device)
         self.native = _load_resolver()
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
         # One resolved Host row per selected token, not per Hot-cache slot.
@@ -126,6 +138,7 @@ class HiSparseNPUOps:
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
+        self.ordered_starts: torch.Tensor | None = None
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
@@ -257,6 +270,11 @@ class HiSparseNPUOps:
         During replay, external tensors remain owned by the runtime/workspace.
         Callers must destroy graphs before releasing or rebinding those owners.
         """
+        if self.ordered_starts is not None:
+            if workspace.ordered is None:
+                raise RuntimeError("Ordered HiSparse workspace was not prepared before capture")
+            workspace.ordered.resolve(self.ordered_starts, arguments, self.attention_block_stride)
+            return
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
         workspace.native.hisparse_resolve_residency(
@@ -292,6 +310,11 @@ class HiSparseNPUOps:
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
+        if self.workspace is not None and self.workspace.ordered is not None:
+            from vllm_ascend.ops.triton.hisparse_sparse_copy import sparse_copy
+
+            sparse_copy(self.host_mapping, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts)
+            return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
 
     def hisparse_gather_plan(

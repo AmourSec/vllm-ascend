@@ -18,6 +18,7 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
@@ -29,8 +30,10 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
+from vllm_ascend.hisparse.ordered_qli import ordered_qli, supports_ordered_qli
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
+from vllm_ascend.ops.triton.hisparse_sparse_copy import register_sparse_copy_warmup
 from vllm_ascend.utils import vllm_version_is
 
 # Bound the temporary D2D packing workspace independently of prefill length.
@@ -147,6 +150,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
+        if device.type == "npu" and get_ascend_config().hisparse_ordered_plan:
+            register_sparse_copy_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if self.use_pcp:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
@@ -217,6 +222,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    _ordered_qli: bool = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -250,6 +257,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
+        self._ordered_qli = (
+            get_ascend_config().hisparse_ordered_plan
+            and self.has_indexer
+            and not self.skip_topk
+            # A draft can reuse a previous mixed batch's untagged top-k.
+            and not self._is_mtp_layer
+            and supports_ordered_qli(self.indexer)
+        )
+        if self._ordered_qli:
+            self.hisparse_cache.runtime.index_group._ascend_ordered = True
+            logger.info_once("[hisparse] Ordered FP8 indexer and SparseKvPlan enabled.", scope="process")
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         max_rows = max(
@@ -257,6 +275,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self.vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
+
+    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
+        # Metadata may be reused across layers. Clear the selector on mixed
+        # batches and rollback layers so they retain the native LI/QLI path.
+        pure_decode = attn_metadata.num_decode_tokens > 0 and not attn_metadata.num_prefills
+        indexer_metadata.topk_selector = ordered_qli if self._ordered_qli and pure_decode else None
 
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
@@ -748,6 +772,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         if num_decode:
             assert cache.source_block_table is not None
+            if self._ordered_qli:
+                # The leader launches the resolver on Core's copy stream. Keep
+                # the live device boundaries for variable-width verification.
+                cache.runtime.cache_ops.ordered_starts = None if metadata.num_prefills else metadata.query_start_loc
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
