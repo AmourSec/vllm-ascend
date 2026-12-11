@@ -100,69 +100,179 @@ def _check_layer_copy(name, runtime, sources, destinations):
     return expected.numel()
 
 
-def _miss_pairs(counts, packed, source, destination):
+def _miss_pairs(counts, packed, source, destination, starts=None):
+    # The plan packs the union's descriptors into the first rows of a request.
+    # A verification row can therefore carry more misses than its own cold TopK.
+    starts = starts if starts is not None else list(range(len(counts) + 1))
     sources, destinations = [], []
-    for row, count in enumerate(counts):
-        if not 0 <= count <= sum(token >= 0 for token in packed[row]):
-            raise ValueError(f"Invalid ordered miss count for row {row}: {count}")
-        sources.extend(source[row][:count])
-        destinations.extend(destination[row][:count])
+    for start, end in zip(starts, starts[1:]):
+        refs = sum(token >= 0 for row in packed[start:end] for token in row)
+        if sum(counts[start:end]) > refs:
+            raise ValueError(f"Invalid ordered miss count for rows {start}:{end}")
+        for row in range(start, end):
+            count = counts[row]
+            if not 0 <= count <= min(len(source[row]), len(destination[row])):
+                raise ValueError(f"Invalid ordered miss count for row {row}: {count}")
+            sources.extend(source[row][:count])
+            destinations.extend(destination[row][:count])
     if len(set(destinations)) != len(destinations):
         raise ValueError("Duplicate live Hot destination")
     return sources, destinations
 
 
+def _check_current_rows(starts, lengths, slots, logical, packed, misses, route, physical, sfa, block, stride, width):
+    """Check each live target lane against its write slot and the final tie-ordered SFA input."""
+    hits = [0] * width
+    if len(set(slots)) != len(slots) or min(slots) < block:
+        raise ValueError("Invalid or aliased current Resident slots")
+    for req, (start, end) in enumerate(zip(starts, starts[1:])):
+        base = lengths[req] - (end - start)
+        for row in range(start, end):
+            if any(token >= base for token in packed[row] + misses[row]):
+                raise ValueError(f"Current KV entered the cold plan for request {req}, row {row}")
+            higher, tied = [], []
+            for col, encoded in enumerate(logical[row]):
+                if encoded < 0:
+                    continue
+                token = encoded & 0x3FFFFFFF
+                device_row = physical[row][col]
+                if token >= base:
+                    lane = token - base
+                    if lane > row - start:
+                        raise ValueError(f"Noncausal current KV for request {req}, row {row}, lane {lane}")
+                    slot = slots[start + lane]
+                    if route[row][col] != slot or device_row != slot:
+                        raise ValueError(f"Wrong current KV slot for request {req}, row {row}, lane {lane}")
+                    hits[lane] += 1
+                if device_row >= 0:
+                    ordered = tied if encoded & 0x40000000 else higher
+                    ordered.append(device_row // block * stride + device_row % block)
+            ordered = higher + tied
+            if sfa[row] != ordered + [-1] * (len(logical[row]) - len(ordered)):
+                raise ValueError(f"Incorrect SFA physical indices for request {req}, row {row}")
+    return hits
+
+
+def _verify_group(runtime, names, batch, dma):
+    plan = runtime.cache_ops.workspace.ordered
+    group = runtime.index_group
+    shared = group.shared_topk
+    name = names[runtime]
+    starts, lengths, slots, mirror, logical = plan.audit
+    starts = starts[: batch + 1].cpu().tolist()
+    if starts[0] != 0 or any(not 1 <= end - start <= plan.width for start, end in zip(starts, starts[1:])):
+        raise ValueError(f"{name} invalid target query offsets: {starts}")
+    rows = starts[-1]
+    slots = slots[:rows].cpu().tolist()
+    mirror = mirror[:rows].cpu().tolist()
+    if [dma.get(host) for host in mirror] != slots:
+        raise ValueError(f"{name} current write slots differ from the D2H descriptors")
+    # A request may use fewer than its maximum number of speculative rows.
+    live = [i * plan.width + lane for i in range(batch) for lane in range(starts[i + 1] - starts[i])]
+
+    def aligned(tensor):
+        values = tensor[: batch * plan.width].cpu().tolist()
+        return [values[i] for i in live]
+
+    # SparseKvPlan publishes a single status for the union at its first row.
+    status = plan.scratch[: batch * plan.width].cpu().tolist()
+    if any(status[i * plan.width] < 0 for i in range(batch)):
+        raise ValueError(f"{name} rejected the ordered plan")
+    counts = shared.swap_counts[:rows].cpu().tolist()
+    if counts != aligned(plan.counts):
+        raise ValueError(f"{name} miss counts differ between SparseKvPlan and HiSparse")
+    packed = aligned(plan.packed)
+    src, dst = _miss_pairs(
+        counts,
+        packed,
+        shared.swap_host_physical_rows[:rows].cpu().tolist(),
+        shared.swap_device_physical_rows[:rows].cpu().tolist(),
+        starts,
+    )
+    if set(mirror).intersection(src) or set(slots).intersection(dst):
+        raise ValueError(f"{name} sparse copy overlaps current writes")
+    block = runtime.hot.block_size
+    stride = runtime.cache_ops.attention_block_stride or runtime.hot.attention_block_stride
+    current_hits = _check_current_rows(
+        starts,
+        lengths[:batch].cpu().tolist(),
+        slots,
+        logical[:rows].cpu().tolist(),
+        packed,
+        [row[:n] for row, n in zip(aligned(plan.tokens), counts)],
+        aligned(plan.route),
+        shared.device_topk_rows[:rows].cpu().tolist(),
+        shared.physical_topk_indices[:rows].cpu().tolist(),
+        block,
+        stride,
+        plan.width,
+    )
+    checked = {}
+    for layer in (runtime, *group.followers):
+        if layer.resident_source_index != runtime.resident_source_index:
+            raise ValueError(f"{names[layer]} does not share the leader's Resident mapping")
+        checked[names[layer]] = _check_layer_copy(names[layer], layer, src, dst) if src else 0
+    return {
+        "misses": counts,
+        "hits": sum(token >= 0 for row in packed for token in row) - len(src),
+        "current_hits_by_lane": current_hits,
+        "checked_bytes": checked,
+    }
+
+
 class CopyAuditWorker:
     """Worker extension for diagnostics between synchronous engine steps."""
 
-    def verify_hisparse_copy(self, batch):
+    @staticmethod
+    def observe_hisparse_plan(plan, starts, lengths, slots, mirror, logical):
+        # Snapshot before the next indexer or draft overwrites these buffers.
+        # All graph sizes replay into the same long-lived allocation.
+        if not hasattr(plan, "audit"):
+            requests = plan.identities.numel()
+            rows = plan.packed.shape[0]
+            plan.audit = (
+                starts.new_empty((requests + 1,)),
+                lengths.new_empty((requests,)),
+                slots.new_empty((rows,)),
+                mirror.new_empty((rows,)),
+                logical.new_empty(plan.packed.shape),
+            )
+        real = logical.shape[0]
+        inputs = (starts, lengths, slots[:real], mirror[:real], logical)
+        for output, data in zip(plan.audit, inputs):
+            n = min(data.shape[0], output.shape[0])
+            output[:n].copy_(data[:n])
+
+    def verify_hisparse_copy(self, batch, width):
         import torch
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
 
         torch.npu.synchronize()
-        context = dict(self.model_runner.vllm_config.compilation_config.static_forward_context)
-        context.update(dict(self.model_runner.get_model().named_modules()))
-        runtimes = {
-            layer.hisparse_cache.runtime: name
-            for name, layer in context.items()
-            if getattr(layer, "hisparse_cache", None) is not None
+        worker = getattr(get_kv_transfer_group(), "connector_worker", None)
+        if worker is None or not hasattr(worker, "cache_layer_names"):
+            raise RuntimeError("Copy verification requires the standalone Ascend HiSparseConnector worker")
+        # The target's verification rows are durable by finish_forward. Draft
+        # network writes have a separate mirror during the next start_step.
+        names = {
+            handle.runtime: name
+            for handle, name in zip(worker.cache_handles, worker.cache_layer_names)
+            if not handle.draft_layer
         }
-        report = {}
-        for runtime, name in runtimes.items():
-            if not runtime.is_group_leader:
-                continue
-            plan = runtime.cache_ops.workspace.ordered
-            if plan is None:
-                continue
-            group = runtime.index_group
-            shared = group.shared_topk
-            counts = shared.swap_counts[:batch].cpu().tolist()
-            if plan.width != 1 or min(plan.scratch[:batch].cpu().tolist()) < 0:
-                raise ValueError(f"{name} does not have a valid single-query plan")
-            if counts != plan.counts[:batch].cpu().tolist():
-                raise ValueError(f"{name} miss counts differ between SparseKvPlan and HiSparse")
-            packed = plan.packed[:batch].cpu().tolist()
-            src, dst = _miss_pairs(
-                counts,
-                packed,
-                shared.swap_host_physical_rows[:batch].cpu().tolist(),
-                shared.swap_device_physical_rows[:batch].cpu().tolist(),
-            )
-            checked = {}
-            for layer in (runtime, *group.followers):
-                layer_name = runtimes[layer]
-                checked[layer_name] = _check_layer_copy(layer_name, layer, src, dst) if src else 0
-            report[name] = {
-                "misses": counts,
-                "hits": sum(token >= 0 for row in packed for token in row) - len(src),
-                "checked_bytes": checked,
+        d2h, groups = {}, {}
+        for runtime, name in names.items():
+            dma = {
+                span.destination_start + i: span.source_starts[runtime.resident_source_index] + i
+                for span in worker._row_mirrors
+                for i in range(span.num_rows)
             }
-        if not report:
-            groups = {
-                name: (rt.is_group_leader, getattr(rt.index_group, "_ascend_ordered", False))
-                for rt, name in runtimes.items()
-            }
-            raise RuntimeError(f"No ordered workspace in {len(context)} modules. HiSparse groups {groups}")
-        return report
+            if not dma:
+                raise ValueError(f"{name} has no live target mirror descriptors")
+            d2h[name] = _check_layer_copy(name, runtime, list(dma), list(dma.values()))
+            if runtime.is_group_leader and runtime.cache_ops.workspace.ordered is not None:
+                if runtime.cache_ops.workspace.ordered.width != width:
+                    raise ValueError(f"{name} expected {width} target KV lanes")
+                groups[name] = _verify_group(runtime, names, batch, dma)
+        return {"groups": groups, "target_d2h_bytes": d2h}
 
 
 def _check_coverage(samples):
@@ -179,6 +289,24 @@ def _check_coverage(samples):
     if missing:
         raise RuntimeError(f"No real Host misses for {missing}. Increase context or reduce --kv-cache-gib.")
     return checked
+
+
+def _diagnostic_result(tokens, samples):
+    checks = [step["groups"] for step in samples]
+    checked = _check_coverage(checks)
+    lanes = [group["current_hits_by_lane"] for step in checks for group in step.values()]
+    current = [sum(counts) for counts in zip(*lanes)]
+    if not all(current):
+        raise RuntimeError(f"Some target KV lanes were never selected: {current}. Increase --output-len.")
+    return {
+        "token_ids": list(tokens.values()),
+        "checks": checks,
+        "checked_bytes": checked,
+        "current_hits_by_lane": current,
+        "target_d2h_bytes": {
+            name: sum(step["target_d2h_bytes"][name] for step in samples) for name in samples[0]["target_d2h_bytes"]
+        },
+    }
 
 
 def decode(engine, prompts, sampling, warmup_steps, verify=None):
@@ -219,7 +347,7 @@ def decode(engine, prompts, sampling, warmup_steps, verify=None):
     if len(finished) != len(ids) or any(len(row) != sampling.max_tokens for row in tokens.values()):
         raise RuntimeError("Generation ended without the requested number of output tokens")
     if verify is not None:
-        return {"token_ids": list(tokens.values()), "checks": samples, "checked_bytes": _check_coverage(samples)}
+        return _diagnostic_result(tokens, samples)
     if not samples:
         raise RuntimeError("No steady full-batch decode steps. Increase --output-len or reduce --warmup-steps.")
     return {"token_ids": [tokens[rid] for rid in ids], "steps": samples, "first_output_steps": first_output_steps}
@@ -270,7 +398,7 @@ def run(args):
         sampling = SamplingParams(max_tokens=args.output_len, **params)
 
         def verify():
-            (report,) = model.collective_rpc("verify_hisparse_copy", args=(args.batch,))
+            (report,) = model.collective_rpc("verify_hisparse_copy", args=(args.batch, args.mtp + 1))
             return report
 
         runs = [
@@ -286,7 +414,10 @@ def run(args):
     finally:
         model.llm_engine.engine_core.shutdown()
     if args.verify_copy:
-        summary = {"checked_bytes_per_run": [item["checked_bytes"] for item in runs]}
+        summary = {
+            f"{key}_per_run": [item[key] for item in runs]
+            for key in ("checked_bytes", "current_hits_by_lane", "target_d2h_bytes")
+        }
     else:
         summary = summarize([sample for item in runs for sample in item["steps"]], args.batch)
     report = dict(ordered=args.ordered, workload=workload, summary=summary, counters=counters, runs=runs)
@@ -295,10 +426,10 @@ def run(args):
     print(json.dumps({"output": str(args.output), "summary": summary, "counters": counters}))
 
 
-def compare(baseline, ordered):
+def compare(baseline, ordered, *, ordered_baseline=False):
     if any("tpot_ms" not in report["summary"] for report in (baseline, ordered)):
         raise ValueError("Untimed copy checks cannot be used for performance comparisons")
-    if baseline["ordered"] or not ordered["ordered"] or baseline["workload"] != ordered["workload"]:
+    if baseline["ordered"] != ordered_baseline or not ordered["ordered"] or baseline["workload"] != ordered["workload"]:
         raise ValueError("Expected baseline and ordered reports from identical workloads")
     workload = baseline["workload"]
     for report in (baseline, ordered):
@@ -329,7 +460,7 @@ def main():
     bench.add_argument("model", type=Path)
     bench.add_argument("output", type=Path)
     bench.add_argument("--ordered", action="store_true")
-    bench.add_argument("--verify-copy", action="store_true", help="Untimed per-layer Host/Hot byte check on TP1")
+    bench.add_argument("--verify-copy", action="store_true", help="Untimed TP1 current KV and bidirectional byte audit")
     bench.add_argument("--eager", action="store_true")
     bench.add_argument("--in-process", action="store_true", help="Start scheduling only after all requests arrive")
     bench.add_argument("--tp", type=int, choices=(1, 4), default=1)
@@ -348,11 +479,12 @@ def main():
     check = commands.add_parser("compare")
     check.add_argument("baseline", type=Path)
     check.add_argument("ordered", type=Path)
+    check.add_argument("--ordered-baseline", action="store_true", help="Compare two revisions with --ordered enabled")
     check.add_argument("--max-tpot-ratio", type=float, help="Fail if ordered TPOT / baseline TPOT exceeds this value")
     args = parser.parse_args()
     if args.command == "run":
-        if args.verify_copy and (not args.ordered or args.tp != 1 or args.mtp or not 1 <= args.batch <= 4):
-            bench.error("--verify-copy requires --ordered, TP1, MTP0 and batch 1–4")
+        if args.verify_copy and (not args.ordered or args.tp != 1 or not 1 <= args.batch <= 4):
+            bench.error("--verify-copy requires --ordered, TP1 and batch 1–4")
         warmup = 0 if args.verify_copy else args.warmup_steps
         if args.kv_cache_gib <= 0 or not math.isfinite(args.kv_cache_gib):
             bench.error("--kv-cache-gib must be a finite positive number")
@@ -360,7 +492,11 @@ def main():
             bench.error("Provide positive batch, input length and repeats, with enough output tokens after warmup")
         run(args)
     else:
-        result = compare(json.loads(args.baseline.read_bytes()), json.loads(args.ordered.read_bytes()))
+        result = compare(
+            json.loads(args.baseline.read_bytes()),
+            json.loads(args.ordered.read_bytes()),
+            ordered_baseline=args.ordered_baseline,
+        )
         print(json.dumps(result, indent=2))
         if args.max_tpot_ratio is not None and result["tpot_ratio"] > args.max_tpot_ratio:
             raise SystemExit("Ordered decode exceeded the TPOT limit")

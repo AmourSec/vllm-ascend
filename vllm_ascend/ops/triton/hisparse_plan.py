@@ -37,6 +37,8 @@ def _lookup(table, row, tokens, columns, stride, BLOCK: tl.constexpr, HOT: tl.co
 @triton.jit(do_not_specialize=["rows", "num_states", "host_rows"])
 def _prepare(
     starts,
+    lengths,
+    write_slots,
     states,
     valid_rows,
     source,
@@ -80,8 +82,24 @@ def _prepare(
         col = tl.arange(0, K)
         token = tl.load(logical + row * logical_stride + col, valid, other=-1)
         token = tl.where(token >= 0, token & 0x3FFFFFFF, -1)
+        if write_slots is not None:
+            # The verification span ends at the live (post-rollback)
+            # sequence length. Never reload tentative or rewritten rows
+            # from Host, even when no valid Resident slot was published.
+            base = tl.load(lengths + req) - (end - start)
+            delta = token - base
+            recent = (token >= 0) & (delta >= 0)
+            if WIDTH == 1:
+                written = tl.load(write_slots + start, valid, other=-1)
+            else:
+                written = tl.load(write_slots + start + delta, valid & recent & (delta <= tile), other=-1)
+            usable = (written >= BLOCK) & (written < 2147483647) & (delta <= tile)
+            direct = tl.where(usable, written.to(tl.int32), -1)
+            token = tl.where(recent, -1, token)
         host = _lookup(source, req, token, source_cols, source_stride, BLOCK)
         device = _lookup(resident, state, token, resident_cols, resident_stride, BLOCK)
+        if write_slots is not None:
+            device = tl.where(recent, direct, device)
         # Retain the original column order for SFA. A negative route encodes
         # the inverse of the stable compaction, -1 is an invalid selection.
         cold = (device < 0) & (host >= 0) & (host < host_rows)
@@ -224,11 +242,12 @@ def _publish(
             tl.store(lru + pos, age.to(tl.int16))
 
 
-def prepare_ordered(plan, starts, args, requests):
+def prepare_ordered(plan, starts, args, requests, current_kv=None):
     source, resident = args["source_block_table"], args["resident_block_table"]
     logical = args["global_indices"]
     _prepare[(requests, plan.width + plan.capacity // 1024)](
         starts,
+        *(current_kv or (None, None)),
         args["request_state_indices"],
         args["num_valid_rows"],
         source,

@@ -22,11 +22,67 @@ class TestGlm52Benchmark(unittest.TestCase):
         source = [[233, 49], [106, 213]]
         destination = [[0, 4], [3, 0]]
         self.assertEqual(pairs([2, 1], packed, source, destination), ([233, 49, 106], [0, 4, 3]))
+        # Under MTP the first row receives the compacted union's descriptors.
+        self.assertEqual(pairs([2, 0], [[-1, -1], [10, 11]], source, destination, [0, 2]), ([233, 49], [0, 4]))
         with self.assertRaisesRegex(ValueError, "Invalid ordered miss count"):
             pairs([2, 2], packed, source, destination)
         destination[1][0] = 4
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             pairs([2, 1], packed, source, destination)
+
+    def test_current_kv_crosses_page_boundary_and_survives_tie_ordering(self):
+        check = _SCRIPT["_check_current_rows"]
+        args = {
+            "starts": [0, 2, 3],
+            "lengths": [129, 45],
+            "slots": [255, 384, 556],
+            "logical": [[3 | (1 << 30), 127, -1], [7, 127, 128 | (1 << 30)], [44, -1, -1]],
+            "packed": [[-1], [7], [-1]],
+            "misses": [[7], [], []],
+            "route": [[130, 255, -1], [-2, 255, 384], [556, -1, -1]],
+            "physical": [[130, 255, -1], [132, 255, 384], [556, -1, -1]],
+            "sfa": [[639, 514, -1], [516, 639, 1536], [2092, -1, -1]],
+            "block": 128,
+            "stride": 512,
+            "width": 2,
+        }
+        self.assertEqual(check(**args), [3, 1])
+        for field, row, col, value, reason in (
+            ("logical", 0, 1, 128, "Noncausal"),
+            ("route", 1, 2, 255, "Wrong current KV slot"),
+            ("physical", 2, 0, 255, "Wrong current KV slot"),
+            ("packed", 1, 0, 128, "cold plan"),
+            ("misses", 0, 0, 127, "cold plan"),
+            ("sfa", 1, 2, 384, "Incorrect SFA"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, reason):
+                changed = deepcopy(args)
+                changed[field][row][col] = value
+                check(**changed)
+
+    @unittest.skipUnless(find_spec("torch"), "Requires CPU PyTorch")
+    def test_diagnostic_captures_share_stable_snapshots(self):
+        import torch
+
+        observe = _SCRIPT["CopyAuditWorker"].observe_hisparse_plan
+        plan = SimpleNamespace(identities=torch.zeros(2), packed=torch.empty(4, 3))
+        for i, starts in enumerate(([0, 1], [0, 2, 3])):
+            rows = starts[-1]
+            inputs = (
+                torch.tensor(starts),
+                torch.arange(len(starts) - 1) + 128,
+                torch.arange(rows) + 256,
+                torch.arange(rows) + 512,
+                torch.arange(rows * 3).view(rows, 3),
+            )
+            observe(plan, *inputs)
+            if i == 0:
+                addresses = [buf.data_ptr() for buf in plan.audit]
+            self.assertEqual([buf.data_ptr() for buf in plan.audit], addresses)
+            for saved, source in zip(plan.audit, inputs):
+                self.assertTrue(torch.equal(saved[: len(source)], source))
+                source.fill_(-1)
+                self.assertTrue((saved[: len(source)] >= 0).all())
 
     def test_diagnostic_requires_misses_in_every_group_and_never_times_rpc(self):
         engine = Mock()
@@ -36,14 +92,47 @@ class TestGlm52Benchmark(unittest.TestCase):
             for n in (1, 2, 3)
         ]
         checked = {f"layer-{i}": 1152 for i in range(6, 10)}
-        check = {"layer-6": {"checked_bytes": checked}}
+        check = {"layer-6": {"checked_bytes": checked, "current_hits_by_lane": [2, 1]}}
+        step = {"groups": check, "target_d2h_bytes": checked}
         with patch.object(_SCRIPT["time"], "perf_counter_ns", side_effect=AssertionError("unexpected timing")):
-            result = decode(engine, ["a"], SimpleNamespace(max_tokens=3), warmup_steps=5, verify=lambda: check)
+            result = decode(engine, ["a"], SimpleNamespace(max_tokens=3), warmup_steps=5, verify=lambda: step)
         self.assertEqual(result["checked_bytes"], checked)
+        self.assertEqual(result["target_d2h_bytes"], checked)
+        self.assertEqual(result["current_hits_by_lane"], [2, 1])
         self.assertNotIn("steps", result)
+        check["layer-6"]["current_hits_by_lane"][1] = 0
+        with self.assertRaisesRegex(RuntimeError, "never selected"):
+            _SCRIPT["_diagnostic_result"]({}, [step])
         check["layer-10"] = {"checked_bytes": {"layer-10": 0}}
         with self.assertRaisesRegex(RuntimeError, "No real Host misses.*layer-10"):
             _SCRIPT["_check_coverage"]([check])
+
+    def test_rpc_checks_worker_and_target_width_and_skips_draft_mirror(self):
+        verify = _SCRIPT["CopyAuditWorker"]().verify_hisparse_copy
+        leader = Mock(resident_source_index=1, is_group_leader=True)
+        leader.cache_ops.workspace.ordered.width = 4
+        worker = SimpleNamespace(
+            cache_handles=[Mock(runtime=leader, draft_layer=False), Mock(draft_layer=True)],
+            cache_layer_names=["layer-6", "draft"],
+            _row_mirrors=[SimpleNamespace(destination_start=101, source_starts=(303, 404), num_rows=2)],
+        )
+        transfer = Mock()
+        transfer.get_kv_transfer_group.return_value = None
+        copies = Mock(return_value=2304)
+        group = Mock(return_value={"current_hits_by_lane": [1, 1, 0, 0]})
+        with (
+            patch.dict("sys.modules", {"torch": Mock(), "vllm.distributed.kv_transfer": transfer}),
+            patch.dict(verify.__globals__, _check_layer_copy=copies, _verify_group=group),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "standalone Ascend HiSparseConnector"):
+                verify(1, 4)
+            transfer.get_kv_transfer_group.return_value = SimpleNamespace(connector_worker=worker)
+            result = verify(1, 4)
+            copies.assert_called_once_with("layer-6", leader, [101, 102], [404, 405])
+            group.assert_called_once_with(leader, {leader: "layer-6"}, 1, {101: 404, 102: 405})
+            self.assertEqual(result["target_d2h_bytes"], {"layer-6": 2304})
+            with self.assertRaisesRegex(ValueError, "expected 2 target KV lanes"):
+                verify(1, 2)
 
     @unittest.skipUnless(find_spec("torch"), "Requires CPU PyTorch")
     def test_compare_strided_hot_pages_by_raw_byte(self):
@@ -99,6 +188,12 @@ class TestGlm52Benchmark(unittest.TestCase):
         ordered = deepcopy(baseline)
         ordered.update(ordered=True, summary={"tpot_ms": 1})
         self.assertEqual(compare(baseline, ordered)["tpot_ratio"], 0.5)
+        previous = dict(baseline, ordered=True)
+        self.assertEqual(compare(previous, ordered, ordered_baseline=True)["tpot_ratio"], 0.5)
+        with self.assertRaisesRegex(ValueError, "Expected baseline"):
+            compare(previous, ordered)
+        with self.assertRaisesRegex(ValueError, "Expected baseline"):
+            compare(baseline, ordered, ordered_baseline=True)
         ordered["runs"][0]["first_output_steps"] = [3]
         with self.assertRaisesRegex(ValueError, "Different first-output schedules"):
             compare(baseline, ordered)
