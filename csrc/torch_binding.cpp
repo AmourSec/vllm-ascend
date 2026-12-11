@@ -52,6 +52,9 @@
 #include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_torch_adpt.h"
 #include "attention/recurrent_gated_delta_rule_v310/recurrent_gated_delta_rule_310_torch_adpt.h"
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
+#ifndef ASCEND_PLATFORM_310P
+#include "attention/hisparse_resolve_residency/hisparse_cpu_prefetch.h"
+#endif
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant/grouped_matmul_situ_quant_torch_adpt.h"
 #include "moe/grouped_matmul_situ_quant_msd/grouped_matmul_situ_quant_msd_torch_adpt.h"
@@ -2839,6 +2842,23 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.class_<vllm_ascend::hisparse::CpuPrefetch>("HiSparseCpuPrefetch")
+        .def(torch::init<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, bool>(), "",
+             {torch::arg("host"), torch::arg("source"), torch::arg("counts"), torch::arg("packed"),
+              torch::arg("staging"), torch::arg("is_cpu_mapped") = false})
+        .def("submit", &vllm_ascend::hisparse::CpuPrefetch::submit)
+        .def("wait_ready", &vllm_ascend::hisparse::CpuPrefetch::wait_ready)
+        .def("stats", &vllm_ascend::hisparse::CpuPrefetch::stats);
+    ops.class_<vllm_ascend::hisparse::PrefetchWorker>("HiSparsePrefetchWorker")
+        .def(torch::init<at::Tensor, bool>(), "", {torch::arg("mailbox"), torch::arg("is_cpu_mapped") = false})
+        .def("configure_snapshot", &vllm_ascend::hisparse::PrefetchWorker::configure_snapshot)
+        .def("configure_mapped", &vllm_ascend::hisparse::PrefetchWorker::configure_mapped)
+        .def("drain", &vllm_ascend::hisparse::PrefetchWorker::drain)
+        .def("close", &vllm_ascend::hisparse::PrefetchWorker::close)
+        .def("add", &vllm_ascend::hisparse::PrefetchWorker::add)
+        .def("add_grouped", &vllm_ascend::hisparse::PrefetchWorker::add_grouped)
+        .def("stats", &vllm_ascend::hisparse::PrefetchWorker::stats)
+        .def("snapshot_stats", &vllm_ascend::hisparse::PrefetchWorker::snapshot_stats);
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
             "Tensor(a!) resolved, Tensor(a!) errors, Tensor(a!)? attention, Tensor(a!)? counts, "

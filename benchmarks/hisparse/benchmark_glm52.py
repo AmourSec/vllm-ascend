@@ -4,8 +4,10 @@
 
     export VLLM_USE_V2_MODEL_RUNNER=1
     python3 benchmarks/hisparse/benchmark_glm52.py run "$MODEL" baseline.json
-    python3 benchmarks/hisparse/benchmark_glm52.py run "$MODEL" ordered.json --ordered
-    python3 benchmarks/hisparse/benchmark_glm52.py compare baseline.json ordered.json
+    python3 benchmarks/hisparse/benchmark_glm52.py run "$MODEL" ord.json --ordered
+    python3 benchmarks/hisparse/benchmark_glm52.py compare baseline.json ord.json
+    python3 benchmarks/hisparse/benchmark_glm52.py run "$MODEL" on.json --ordered --cpu-prefetch
+    python3 benchmarks/hisparse/benchmark_glm52.py compare ord.json on.json --ordered-baseline --require-cpu-prefetch
 
 Use the same options on both runs, e.g. --tp 4 --mtp 3 --batch 4 --input-len 40000.
 The default captures FULL_DECODE_ONLY. Add --eager to disable graph capture.
@@ -14,7 +16,12 @@ before the first scheduler step. The default process can start prefill
 while the caller is still enqueueing requests.
 For a separate untimed byte check on TP1, use --ordered --verify-copy --batch 4
 --input-len 8192 --output-len 8 --kv-cache-gib 1. Increase context or decrease
-the KV budget if all pages remain resident.
+the KV budget if all pages remain resident. Add --cpu-prefetch to measure the
+fraction of each follower's miss rows actually consumed from staging. CPU
+completions can span decode steps and are reported separately.
+For a TP1 decode trace, add --in-process --profile-dir TRACE. Each repetition
+captures four full-batch steps after warmup. Summarize device overlap with
+python3 benchmarks/hisparse/summarize_prefetch_trace.py TRACE.
 """
 
 import argparse
@@ -25,7 +32,11 @@ import os
 import random
 import statistics
 import time
+from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
+
+_PROFILE_STEPS = 4
 
 
 def engine_options(args):
@@ -33,6 +44,8 @@ def engine_options(args):
     additional = {"enable_cpu_binding": False}
     if args.ordered:
         additional["hisparse_ordered_plan"] = True
+    if args.cpu_prefetch:
+        additional["hisparse_cpu_prefetch"] = True
     options = dict(
         model=str(args.model.resolve()),
         seed=args.seed,
@@ -63,6 +76,12 @@ def engine_options(args):
         # Import by module name in the worker, including when launched as a script.
         module = __spec__.name if __spec__ is not None else Path(__file__).stem
         options["worker_extension_cls"] = f"{module}.CopyAuditWorker"
+    if args.profile_dir:
+        options["profiler_config"] = {
+            "profiler": "torch",
+            "torch_profiler_dir": str(args.profile_dir.resolve()),
+            "torch_profiler_with_stack": False,
+        }
     if args.mtp:
         options["speculative_config"] = {
             "method": "mtp",
@@ -220,6 +239,61 @@ def _verify_group(runtime, names, batch, dma):
     }
 
 
+def _prefetch_stats(names):
+    snapshots = {}
+    for runtime, name in names.items():
+        if not runtime.is_group_leader or runtime.cache_ops.workspace.ordered is None:
+            continue
+        followers = runtime.index_group.followers
+        if len(followers) != 3:
+            continue
+        prefetch = runtime.cache_ops.prefetch
+        if prefetch is None or any(layer.cache_ops.prefetch is not prefetch for layer in followers):
+            raise RuntimeError(f"{name} expected a shared CPU prefetcher for all three followers")
+        workers, consumers = prefetch.stats(), prefetch.consumption()
+        for counters in (workers, consumers):
+            if len(counters) != len(followers) or any(len(values) != 3 or min(values) < 0 for values in counters):
+                raise RuntimeError(f"{name} invalid CPU worker or device consumption counters")
+        snapshots[name] = {
+            names[layer]: (*worker, *consumer) for layer, worker, consumer in zip(followers, workers, consumers)
+        }
+    if not snapshots:
+        raise RuntimeError("No ordered CPU prefetch groups were active")
+    return snapshots
+
+
+def _check_prefetch(previous, current, groups):
+    expected = {name for name, group in groups.items() if len(group["checked_bytes"]) == 4}
+    if set(previous) != expected or set(current) != expected:
+        raise RuntimeError("CPU prefetch groups differ from the verified IndexShare groups")
+    for name, counters in current.items():
+        group = groups[name]
+        followers = set(group["checked_bytes"]) - {name}
+        if set(previous[name]) != followers or set(counters) != followers:
+            raise RuntimeError(f"{name} CPU prefetch counters do not cover all followers")
+        misses = sum(group["misses"])
+        group["cpu_prefetch"] = {}
+        for layer, values in counters.items():
+            delta = tuple(after - before for after, before in zip(values, previous[name][layer]))
+            completed, cpu_rows, failures, steps, used, fallback = delta
+            if min(delta) < 0 or failures:
+                raise ValueError(f"{layer} CPU prefetch counters regressed or payload transfer failed: {delta}")
+            if steps != 1 or used + fallback != misses:
+                raise ValueError(
+                    f"{layer} expected one device consumption step and {misses} miss rows, "
+                    f"got {steps} steps, {used} staging rows and {fallback} fallback rows"
+                )
+            group["cpu_prefetch"][layer] = dict(
+                worker_completions=completed,
+                cpu_h2d_rows=cpu_rows,
+                cpu_payload_failures=failures,
+                steps_seen=steps,
+                consumed_staging_rows=used,
+                fallback_rows=fallback,
+                consumption_coverage_fraction=used / misses if misses else None,
+            )
+
+
 class CopyAuditWorker:
     """Worker extension for diagnostics between synchronous engine steps."""
 
@@ -243,7 +317,8 @@ class CopyAuditWorker:
             n = min(data.shape[0], output.shape[0])
             output[:n].copy_(data[:n])
 
-    def verify_hisparse_copy(self, batch, width):
+    @staticmethod
+    def _audit_targets():
         import torch
         from vllm.distributed.kv_transfer import get_kv_transfer_group
 
@@ -258,6 +333,15 @@ class CopyAuditWorker:
             for handle, name in zip(worker.cache_handles, worker.cache_layer_names)
             if not handle.draft_layer
         }
+        return worker, names
+
+    def begin_hisparse_prefetch_audit(self):
+        # Warmup, capture and partial batches can all contribute to the counters.
+        _, names = self._audit_targets()
+        self._hisparse_prefetch_stats = _prefetch_stats(names)
+
+    def verify_hisparse_copy(self, batch, width, cpu_prefetch=False):
+        worker, names = self._audit_targets()
         d2h, groups = {}, {}
         for runtime, name in names.items():
             dma = {
@@ -272,6 +356,10 @@ class CopyAuditWorker:
                 if runtime.cache_ops.workspace.ordered.width != width:
                     raise ValueError(f"{name} expected {width} target KV lanes")
                 groups[name] = _verify_group(runtime, names, batch, dma)
+        if cpu_prefetch:
+            current = _prefetch_stats(names)
+            _check_prefetch(self._hisparse_prefetch_stats, current, groups)
+            self._hisparse_prefetch_stats = current
         return {"groups": groups, "target_d2h_bytes": d2h}
 
 
@@ -298,7 +386,7 @@ def _diagnostic_result(tokens, samples):
     current = [sum(counts) for counts in zip(*lanes)]
     if not all(current):
         raise RuntimeError(f"Some target KV lanes were never selected: {current}. Increase --output-len.")
-    return {
+    result = {
         "token_ids": list(tokens.values()),
         "checks": checks,
         "checked_bytes": checked,
@@ -307,10 +395,53 @@ def _diagnostic_result(tokens, samples):
             name: sum(step["target_d2h_bytes"][name] for step in samples) for name in samples[0]["target_d2h_bytes"]
         },
     }
+    totals = {}
+    for step in checks:
+        for group in step.values():
+            for layer, values in group.get("cpu_prefetch", {}).items():
+                counts = totals.setdefault(layer, {})
+                for key, value in values.items():
+                    if key != "consumption_coverage_fraction":
+                        counts[key] = counts.get(key, 0) + value
+    if totals:
+        for layer, counts in totals.items():
+            if "steps_seen" not in counts:
+                # Archived blocking reports contain CPU callback counters only.
+                if not counts["rows"]:
+                    raise RuntimeError(f"{layer} had no successful CPU H2D transfers")
+                continue
+            if not counts["cpu_h2d_rows"] or not counts["consumed_staging_rows"]:
+                raise RuntimeError(
+                    f"{layer} requires a real CPU H2D transfer and device consumption of staging rows: {totals}"
+                )
+            misses = counts["consumed_staging_rows"] + counts["fallback_rows"]
+            counts["consumption_coverage_fraction"] = counts["consumed_staging_rows"] / misses
+        result["cpu_prefetch"] = totals
+    return result
 
 
-def decode(engine, prompts, sampling, warmup_steps, verify=None):
+@contextmanager
+def _profile_window(model, name):
+    import torch
+
+    torch.npu.synchronize()
+    model.start_profile(name)
+    try:
+        yield
+    finally:
+        try:
+            torch.npu.synchronize()
+        finally:
+            model.stop_profile()
+
+
+def decode(engine, prompts, sampling, warmup_steps, verify=None, begin_verify=None, profile=None):
     """Measure synchronous engine calls only while all requests are decoding."""
+    with ExitStack() as stack:
+        return _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack)
+
+
+def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack):
     ids = [f"bench-{i}" for i in range(len(prompts))]
     for rid, prompt in zip(ids, prompts):
         engine.add_request(rid, prompt, sampling)
@@ -319,11 +450,17 @@ def decode(engine, prompts, sampling, warmup_steps, verify=None):
     first_output_steps = [None] * len(ids)
     step_index = 0
     samples = []
+    timed = verify is None and profile is None
     while engine.has_unfinished_requests():
         full_batch = not finished and all(tokens.values())
-        start = time.perf_counter_ns() if verify is None else 0
+        if full_batch and begin_verify is not None:
+            begin_verify()
+            begin_verify = None
+        if profile is not None and full_batch and not warmup_steps and not samples:
+            stack.enter_context(profile())
+        start = time.perf_counter_ns() if timed else 0
         outputs = engine.step()
-        elapsed_ms = (time.perf_counter_ns() - start) / 1e6 if verify is None else 0
+        elapsed_ms = (time.perf_counter_ns() - start) / 1e6 if timed else 0
         emitted = 0
         for output in outputs:
             rid = output.request_id
@@ -342,12 +479,21 @@ def decode(engine, prompts, sampling, warmup_steps, verify=None):
                 samples.append(verify())
             elif warmup_steps:
                 warmup_steps -= 1
+            elif profile is not None:
+                if len(samples) < _PROFILE_STEPS:
+                    samples.append(step_index - 1)
+                    if len(samples) == _PROFILE_STEPS:
+                        stack.close()
             else:
                 samples.append({"ms": elapsed_ms, "tokens": emitted})
     if len(finished) != len(ids) or any(len(row) != sampling.max_tokens for row in tokens.values()):
         raise RuntimeError("Generation ended without the requested number of output tokens")
     if verify is not None:
         return _diagnostic_result(tokens, samples)
+    if profile is not None:
+        if len(samples) != _PROFILE_STEPS:
+            raise RuntimeError("Too few full-batch steps for the decode trace. Increase --output-len.")
+        return {"token_ids": list(tokens.values()), "profiled_steps": samples, "first_output_steps": first_output_steps}
     if not samples:
         raise RuntimeError("No steady full-batch decode steps. Increase --output-len or reduce --warmup-steps.")
     return {"token_ids": [tokens[rid] for rid in ids], "steps": samples, "first_output_steps": first_output_steps}
@@ -386,10 +532,13 @@ def run(args):
     else:
         prompt_ids = [rng.choices(range(256, 32000), k=args.input_len) for _ in range(args.batch)]
     prompts = [TokensPrompt(prompt_token_ids=row) for row in prompt_ids]
-    excluded = ("command", "ordered", "output", "model", "prompts", "verify_copy")
+    excluded = ("command", "ordered", "cpu_prefetch", "output", "model", "prompts", "verify_copy", "profile_dir")
     workload = {k: v for k, v in vars(args).items() if k not in excluded}
     workload["model"] = str(args.model.resolve())
     workload["prompt_sha256"] = hashlib.sha256(json.dumps(prompt_ids).encode()).hexdigest()
+    if args.profile_dir:
+        workload["profiled"] = True
+        args.profile_dir.mkdir(parents=True, exist_ok=True)
     params = dict(temperature=0, ignore_eos=True, detokenize=False, output_kind=RequestOutputKind.CUMULATIVE)
     model = LLM(**engine_options(args))
     try:
@@ -397,13 +546,24 @@ def run(args):
         model.generate(prompts, SamplingParams(max_tokens=1, **params), use_tqdm=False)
         sampling = SamplingParams(max_tokens=args.output_len, **params)
 
+        def begin_verify():
+            model.collective_rpc("begin_hisparse_prefetch_audit")
+
         def verify():
-            (report,) = model.collective_rpc("verify_hisparse_copy", args=(args.batch, args.mtp + 1))
+            (report,) = model.collective_rpc("verify_hisparse_copy", args=(args.batch, args.mtp + 1, args.cpu_prefetch))
             return report
 
         runs = [
-            decode(model.llm_engine, prompts, sampling, args.warmup_steps, verify if args.verify_copy else None)
-            for _ in range(args.repeats)
+            decode(
+                model.llm_engine,
+                prompts,
+                sampling,
+                args.warmup_steps,
+                verify=verify if args.verify_copy else None,
+                begin_verify=begin_verify if args.verify_copy and args.cpu_prefetch else None,
+                profile=partial(_profile_window, model, f"hisparse_decode_{i}") if args.profile_dir else None,
+            )
+            for i in range(args.repeats)
         ]
         counters = {
             m.name: m.value
@@ -414,23 +574,42 @@ def run(args):
     finally:
         model.llm_engine.engine_core.shutdown()
     if args.verify_copy:
+        fields = ["checked_bytes", "current_hits_by_lane", "target_d2h_bytes"]
+        if args.cpu_prefetch:
+            fields.append("cpu_prefetch")
+        summary = {f"{key}_per_run": [item[key] for item in runs] for key in fields}
+    elif args.profile_dir:
         summary = {
-            f"{key}_per_run": [item[key] for item in runs]
-            for key in ("checked_bytes", "current_hits_by_lane", "target_d2h_bytes")
+            "profile_dir": str(args.profile_dir.resolve()),
+            "profiled_steps": [r["profiled_steps"] for r in runs],
         }
     else:
         summary = summarize([sample for item in runs for sample in item["steps"]], args.batch)
-    report = dict(ordered=args.ordered, workload=workload, summary=summary, counters=counters, runs=runs)
+    report = dict(
+        ordered=args.ordered,
+        cpu_prefetch=args.cpu_prefetch,
+        workload=workload,
+        summary=summary,
+        counters=counters,
+        runs=runs,
+    )
     with args.output.open("x") as dest:
         json.dump(report, dest, indent=2)
     print(json.dumps({"output": str(args.output), "summary": summary, "counters": counters}))
 
 
-def compare(baseline, ordered, *, ordered_baseline=False):
+def compare(baseline, ordered, *, ordered_baseline=False, require_cpu_prefetch=False):
+    if any(report["workload"].get("profiled") for report in (baseline, ordered)):
+        raise ValueError("Profiled runs cannot be used for performance comparisons")
     if any("tpot_ms" not in report["summary"] for report in (baseline, ordered)):
         raise ValueError("Untimed copy checks cannot be used for performance comparisons")
     if baseline["ordered"] != ordered_baseline or not ordered["ordered"] or baseline["workload"] != ordered["workload"]:
         raise ValueError("Expected baseline and ordered reports from identical workloads")
+    # Reports from before CPU prefetch was introduced omit the flag.
+    if require_cpu_prefetch and (
+        baseline.get("cpu_prefetch", False) is not False or ordered.get("cpu_prefetch") is not True
+    ):
+        raise ValueError("Expected CPU prefetch disabled in the baseline and enabled in the candidate")
     workload = baseline["workload"]
     for report in (baseline, ordered):
         if len(report["runs"]) != workload["repeats"]:
@@ -460,7 +639,9 @@ def main():
     bench.add_argument("model", type=Path)
     bench.add_argument("output", type=Path)
     bench.add_argument("--ordered", action="store_true")
+    bench.add_argument("--cpu-prefetch", action="store_true", help="Enable CPU prefetch for ordered IndexShare groups")
     bench.add_argument("--verify-copy", action="store_true", help="Untimed TP1 current KV and bidirectional byte audit")
+    bench.add_argument("--profile-dir", type=Path, help="Capture four steady decode steps per run on TP1 in-process")
     bench.add_argument("--eager", action="store_true")
     bench.add_argument("--in-process", action="store_true", help="Start scheduling only after all requests arrive")
     bench.add_argument("--tp", type=int, choices=(1, 4), default=1)
@@ -480,9 +661,14 @@ def main():
     check.add_argument("baseline", type=Path)
     check.add_argument("ordered", type=Path)
     check.add_argument("--ordered-baseline", action="store_true", help="Compare two revisions with --ordered enabled")
+    check.add_argument("--require-cpu-prefetch", action="store_true", help="Require CPU prefetch on the candidate only")
     check.add_argument("--max-tpot-ratio", type=float, help="Fail if ordered TPOT / baseline TPOT exceeds this value")
     args = parser.parse_args()
     if args.command == "run":
+        if args.profile_dir and (args.tp != 1 or not args.in_process or args.verify_copy):
+            bench.error("--profile-dir requires TP1 and --in-process and is incompatible with --verify-copy")
+        if args.cpu_prefetch and not args.ordered:
+            bench.error("--cpu-prefetch requires --ordered")
         if args.verify_copy and (not args.ordered or args.tp != 1 or not 1 <= args.batch <= 4):
             bench.error("--verify-copy requires --ordered, TP1 and batch 1–4")
         warmup = 0 if args.verify_copy else args.warmup_steps
@@ -496,6 +682,7 @@ def main():
             json.loads(args.baseline.read_bytes()),
             json.loads(args.ordered.read_bytes()),
             ordered_baseline=args.ordered_baseline,
+            require_cpu_prefetch=args.require_cpu_prefetch,
         )
         print(json.dumps(result, indent=2))
         if args.max_tpot_ratio is not None and result["tpot_ratio"] > args.max_tpot_ratio:

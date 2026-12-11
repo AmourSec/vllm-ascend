@@ -810,8 +810,19 @@ class NPUWorker(GPUWorker):
 
         if self.vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
+            from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
 
-            prepare_hisparse_workspaces(self.vllm_config.compilation_config.static_forward_context)
+            # MemFabric's TP group leader can access both layouts. Other
+            # ranks need the actual Source mapping to distinguish a shared
+            # import from a private pool when profiling precedes KV planning.
+            defer_prefetch = (
+                get_ascend_config().hisparse_cpu_prefetch
+                and uses_memfabric_pd(self.vllm_config.kv_transfer_config)
+                and get_tp_group().rank_in_group != 0
+            )
+            prepare_hisparse_workspaces(
+                self.vllm_config.compilation_config.static_forward_context, defer_prefetch=defer_prefetch
+            )
 
         randomize_inputs = envs.VLLM_RANDOMIZE_DP_DUMMY_INPUTS and self.parallel_config.data_parallel_size > 1
 

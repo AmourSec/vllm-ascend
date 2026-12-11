@@ -104,6 +104,41 @@ visibility and padding. It reports NPU graph replay times in microseconds
 and exits with an error if any tested shape has higher median latency.
 Pass `--eager` to measure the direct calls.
 
+### CPU prefetch
+
+On Ascend 950DT, CPU prefetch can overlap the transfer of missing KV rows
+for the next three layers with computation in the current layer. Follow the
+[ordered decode](#ordered-decode) setup and rebuild the vLLM Ascend C++
+extension to include the native prefetch worker. No separate prefetch library is
+required. Enable both options in the same argument.
+
+```bash
+--additional-config '{"hisparse_ordered_plan":true,"hisparse_cpu_prefetch":true}'
+```
+
+`hisparse_cpu_prefetch` defaults to `false`. Enabling it without
+`hisparse_ordered_plan` raises a configuration error. Prefetch applies only
+to decode-only batches in ordered groups with one indexer and exactly three
+followers. Other groups and batches keep their existing refill path.
+
+The indexer layer reserves an HBM packet while preparing its plan. After
+SparseKvPlan returns, the device writes live counts and source row IDs to a
+separate registered Host control page. The leader's MTE refill publishes a
+ticket on that page. The CPU worker uses the ticket on every graph replay
+to gather the three followers' rows into one packet. It issues a single
+contiguous `halMemcpyBatch` for a nonempty group and publishes one 64-bit
+completion word after the driver returns. Single-query decode checks that
+word in the scatter just before SFA. Multi-row decode can scatter alongside
+QKV and joins the transfer before attention. Late and over-capacity packets
+fall back to the original mapped Host rows without blocking SFA.
+
+Equal-sized groups share one worker, a pinned CPU packing buffer and HBM
+space for up to 16,384 miss rows per follower. Without native Host control
+mapping, the worker uses device descriptor snapshots, a D2H ticket and
+three individual staging packets. Ranks with an imported Host data pool that
+has no local CPU mapping keep the MTE refill. The option is experimental.
+Measure decode latency at your intended context length and batch size.
+
 ### INT8 KV cache
 
 For A2/A3 INT8 C8, use a compatible INT8 KV model and replace the two dtype

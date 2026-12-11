@@ -50,7 +50,7 @@ class OrderedPlan:
         self.resident_rows = full((rows,))
         self.table = full((rows, capacity // 128))
 
-    def resolve(self, starts, args, attention_stride, current_kv=None):
+    def resolve(self, starts, args, attention_stride, current_kv=None, *, prefetch_plan=None):
         requests = min(starts.numel() - 1, self.identities.numel(), args["global_indices"].shape[0])
         if (
             requests <= 0
@@ -77,8 +77,32 @@ class OrderedPlan:
                 or any(t.device != starts.device or t.ndim != 1 or not t.is_contiguous() for t in current_kv)
             ):
                 raise ValueError("Expected live int32 lengths and contiguous Resident write slots for every query")
+        if prefetch_plan is not None:
+            packets, control, ticket, count_dva, source_dva = prefetch_plan
+            if (
+                not 0 < ticket <= 0xFFFFFFFF
+                or count_dva <= 0
+                or count_dva % 4
+                or source_dva <= 0
+                or source_dva % 4
+                or control.device != starts.device
+                or control.dtype != torch.int64
+                or control.shape != (3,)
+                or not control.is_contiguous()
+                or len(packets) != 3
+                or any(
+                    packet.device != starts.device
+                    or packet.dtype != torch.uint8
+                    or packet.ndim != 1
+                    or not packet.is_contiguous()
+                    or packet.numel() < 64
+                    or packet.storage_offset() % 8
+                    for packet in packets
+                )
+            ):
+                raise ValueError("Invalid HiSparse prefetch control, staging headers, ticket or descriptor addresses")
         rows = requests * self.width
-        prepare_ordered(self, starts, args, requests, current_kv)
+        prepare_ordered(self, starts, args, requests, current_kv, prefetch_plan)
         self.op(
             self.identities[:requests],
             self.packed[:rows],
@@ -101,4 +125,4 @@ class OrderedPlan:
             max_token=_MAX_TOKEN,
             block_size=128,
         )
-        publish_ordered(self, starts, args, requests, attention_stride or args["attention_block_stride"])
+        publish_ordered(self, starts, args, requests, attention_stride or args["attention_block_stride"], prefetch_plan)

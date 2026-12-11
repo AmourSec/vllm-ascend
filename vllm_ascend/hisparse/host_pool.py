@@ -19,12 +19,15 @@ from contextvars import ContextVar
 from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING
+from weakref import finalize
 
 import torch
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
+
+    from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch
 
 share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for_planning", default=False)
 
@@ -35,6 +38,9 @@ _LEGACY_MEMFABRIC_POOL = Lock()
 
 # shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
 _shared_owners: list[torch.Tensor] = []
+# Core may drop a Host pool after an unsuccessful teardown. Keep the jobs
+# behind already-published mailbox tickets alive until their workers drain.
+_live_prefetch_mappings: set[MappedHostTensor] = set()
 
 
 def validate_hisparse_pd_order(vllm_config) -> None:
@@ -145,16 +151,21 @@ class MemFabricSharedHostRegion:
             local_device_ptr = device_ptr if device_ptr == address else offload.get_dva(address)
             if not local_device_ptr:
                 raise RuntimeError("MemFabric did not expose a device address for HiSparse Host Source")
-            mapping = MappedHostTensor(owner, memfabric_device_ptr=local_device_ptr)
+            mapping = MappedHostTensor(owner, memfabric_device_ptr=local_device_ptr, cpu_accessible=False)
         if owner is None:
             raise RuntimeError("MemFabric shared HiSparse Host allocation is missing")
         self.base_tensor = owner
+        self._mapping = mapping
         self.base_tensor._hisparse_registration = mapping
         _shared_owners.append(owner)
 
     def cleanup(self) -> None:
-        # TransferEngine MRs retain the backing until process exit.
-        pass
+        # TransferEngine MRs still retain the shared backing until process exit.
+        self._mapping.close()
+
+
+class NativeHostMappingUnavailable(RuntimeError):
+    """This runtime does not provide native AIV access to pinned Host storage."""
 
 
 class MappedHostTensor:
@@ -164,7 +175,9 @@ class MappedHostTensor:
     and been destroyed. No destructor unmaps memory behind asynchronous work.
     """
 
-    def __init__(self, tensor: torch.Tensor, *, memfabric_device_ptr: int | None = None) -> None:
+    def __init__(
+        self, tensor: torch.Tensor, *, memfabric_device_ptr: int | None = None, cpu_accessible: bool = True
+    ) -> None:
         if tensor.device.type != "cpu" or not tensor.is_contiguous():
             raise ValueError("HiSparse host mapping requires a contiguous CPU tensor")
         self.tensor = tensor
@@ -176,6 +189,10 @@ class MappedHostTensor:
         self.device = torch.device("npu", device_index)
         self.closed = False
         self.is_memfabric = memfabric_device_ptr is not None
+        self.cpu_accessible = cpu_accessible
+        self._prefetch_bindings: dict[int, CpuPrefetch] = {}
+        self._control_worker = None
+        self._close_lock = Lock()
         self._memfabric_cleanup: ExitStack | None = None
         self._lib: ctypes.CDLL | None = None
         if memfabric_device_ptr is not None:
@@ -186,7 +203,15 @@ class MappedHostTensor:
             return
         # Native ACL AIV host-memory mapping requires HDK 26.1 or later.
         # Check support, then register the pinned host range. close() unregisters it.
-        self._lib = ctypes.CDLL("libascendcl.so")
+        try:
+            self._lib = ctypes.CDLL("libascendcl.so")
+        except OSError as exc:
+            if "No such file or directory" not in str(exc):
+                raise
+            raise NativeHostMappingUnavailable("libascendcl.so is unavailable") from exc
+        for symbol in ("aclrtHostRegister", "aclrtHostUnregister", "aclrtHostMemMapCapabilities"):
+            if not hasattr(self._lib, symbol):
+                raise NativeHostMappingUnavailable(f"Native AIV Host mapping requires {symbol}")
         self._lib.aclrtHostRegister.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint64,
@@ -200,10 +225,10 @@ class MappedHostTensor:
         self._lib.aclrtHostMemMapCapabilities.restype = ctypes.c_int
         capability = ctypes.c_int()
         status = self._lib.aclrtHostMemMapCapabilities(device_index, _ACL_HAC_AIV, ctypes.byref(capability))
-        if status or not capability.value:
-            raise RuntimeError(
-                f"HiSparse requires AIV host-memory mapping: status={status}, capability={capability.value}"
-            )
+        if status:
+            raise RuntimeError(f"HiSparse AIV host-memory mapping capability query failed: {status}")
+        if not capability.value:
+            raise NativeHostMappingUnavailable("The device does not support native AIV host-memory mapping")
         # The upstream host-pool allocator supplies an aligned subview of a
         # larger backing allocation. Register that range, not its unaligned
         # storage base; retained tensor ownership still retains the backing.
@@ -228,16 +253,38 @@ class MappedHostTensor:
             raise ValueError("HiSparse source is outside its registered host allocation")
         return self.device_ptr + offset
 
+    def add_prefetch_binding(self, binding: CpuPrefetch) -> None:
+        with self._close_lock:
+            if self.closed or not self.cpu_accessible:
+                raise RuntimeError("CPU prefetch requires a live, CPU-accessible HiSparse Host mapping")
+            self._prefetch_bindings[id(binding)] = binding
+            _live_prefetch_mappings.add(self)
+
     def close(self) -> None:
-        if self.closed:
-            return
-        if self._memfabric_cleanup is not None:
-            self._memfabric_cleanup.close()
-        elif self._lib is not None:
-            status = self._lib.aclrtHostUnregister(self.host_address)
-            if status:
-                raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
-        self.closed = True
+        with self._close_lock:
+            if self.closed:
+                return
+            if self._prefetch_bindings or self._control_worker is not None:
+                # Finish queued graph publications before draining their CPU
+                # jobs. Index groups with the same geometry share a worker.
+                torch.npu.synchronize(self.device)
+                workers = {id(b.storage.worker): b.storage.worker for b in self._prefetch_bindings.values()}
+                for worker in workers.values():
+                    worker.drain()
+                if self._control_worker is not None:
+                    # This private control page owns its polling thread.
+                    # Native close drains and joins it before Host unregister.
+                    self._control_worker.close()
+            if self._memfabric_cleanup is not None:
+                self._memfabric_cleanup.close()
+            elif self._lib is not None:
+                status = self._lib.aclrtHostUnregister(self.host_address)
+                if status:
+                    raise RuntimeError(f"aclrtHostUnregister for HiSparse failed: {status}")
+            self.closed = True
+            self._prefetch_bindings.clear()
+            self._control_worker = None
+            _live_prefetch_mappings.discard(self)
 
 
 def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabric: bool = False) -> torch.Tensor:
@@ -291,6 +338,30 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
     # through this base tensor until its explicit, drained shutdown.
     tensor._hisparse_registration = mapping
     return tensor
+
+
+class NativePrefetchControl:
+    """Own one page-aligned native Host control allocation and its worker."""
+
+    def __init__(self, nbytes: int) -> None:
+        self.tensor = allocate_mapped_host((nbytes,), torch.uint8)
+        self._mapping = self.tensor._hisparse_registration
+        self.device_ptr = self._mapping.address_of(self.tensor)
+        _live_prefetch_mappings.add(self._mapping)
+        self._finalizer = finalize(self, self._mapping.close)
+        # A workspace that lives through process exit can still own live graphs.
+        self._finalizer.atexit = False
+
+    def attach_worker(self, worker) -> None:
+        mapping = self._mapping
+        with mapping._close_lock:
+            if mapping.closed or mapping._control_worker is not None or worker is None:
+                raise RuntimeError("Expected an open HiSparse control allocation without a worker")
+            mapping._control_worker = worker
+
+    def close(self) -> None:
+        self._mapping.close()
+        self._finalizer.detach()
 
 
 def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
