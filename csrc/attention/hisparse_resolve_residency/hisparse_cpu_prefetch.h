@@ -377,7 +377,9 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         std::condition_variable work_, done_;
         const Job* jobs_{};
         size_t layers_{};
-        size_t rows_{}, generation_{}, pending_{};
+        size_t rows_{}, pending_{};
+        std::atomic<size_t> generation_{0};
+        bool more_layers_{false};
         bool stop_{false}, valid_{true};
 
         void loop(size_t lane) noexcept
@@ -393,6 +395,16 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 lock.lock();
                 valid_ &= ok;
                 if (!--pending_) done_.notify_one();
+                if (more_layers_) {
+                    // The next layer normally follows one H2D submission later.
+                    // Recheck under the mutex before sleeping or reading the job.
+                    lock.unlock();
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(400);
+                    while (generation_.load(std::memory_order_relaxed) == seen) {
+                        if (std::chrono::steady_clock::now() >= until) break;
+                    }
+                    lock.lock();
+                }
             }
         }
 
@@ -418,13 +430,14 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 if (thread.joinable()) thread.join();
         }
 
-        bool gather(const Job* jobs, size_t layers, size_t rows) noexcept
+        bool gather(const Job* jobs, size_t layers, size_t rows, bool more) noexcept
         {
             if (rows < 2048 || !helpers_[0].joinable()) return gather_range(jobs, layers, 0, rows);
             std::unique_lock<std::mutex> lock(mutex_);
             jobs_ = jobs;
             layers_ = layers;
             rows_ = rows;
+            more_layers_ = more;
             pending_ = helpers_.size();
             valid_ = true;
             ++generation_;
@@ -448,10 +461,10 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         return true;
     }
 
-    bool enqueue_payload(const Job* jobs, size_t layers, size_t rows) noexcept
+    bool enqueue_payload(const Job* jobs, size_t layers, size_t rows, bool more) noexcept
     {
         if (!rows) return true;
-        if (!gather_pool_.gather(jobs, layers, rows)) return false;
+        if (!gather_pool_.gather(jobs, layers, rows, more)) return false;
         const auto& first = *jobs[0];
         const size_t bytes = rows * layers * first.bytes_;
         auto* dst = reinterpret_cast<void*>(first.destination_ + CpuPrefetch::HEADER);
@@ -470,7 +483,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         for (size_t i = 0; i < batch.size(); i += layers) {
             // Queue ready immediately behind this payload. While the device
             // copies it, the CPU gathers the next layer into a different slice.
-            const bool ok = valid && enqueue_payload(batch.data() + i, layers, rows);
+            const bool ok = valid && enqueue_payload(batch.data() + i, layers, rows, i + layers < batch.size());
             std::fill_n(success.begin() + i, layers, ok);
             auto rc = ops_.write(batch[i]->ready_address(), ok ? 1 : 2, 0, worker_stream_);
             if (rc != ACL_SUCCESS) fail_closed("mapped ready publication", rc);
