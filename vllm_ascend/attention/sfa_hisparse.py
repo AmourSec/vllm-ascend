@@ -30,6 +30,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
+from vllm_ascend.hisparse.cpu_prefetch import PrefetchSelection
 from vllm_ascend.hisparse.ordered_qli import ordered_qli, supports_ordered_qli
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
@@ -43,7 +44,7 @@ _ATTENTION_CHUNK_ROWS = 32
 @dataclass
 class _PendingPack:
     stream: "torch.npu.Stream"
-    indices: torch.Tensor
+    selection: PrefetchSelection
     cache: torch.Tensor
     latent: torch.Tensor
     rope: torch.Tensor
@@ -60,7 +61,7 @@ class _PendingPack:
                 and original.stride() == view.stride()
             )
             for original, view in (
-                (self.indices, indices),
+                (self.selection.indices, indices),
                 (self.cache, cache),
                 (self.latent, latent),
                 (self.rope, rope),
@@ -532,8 +533,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or not pf.staged[ops.follower]
         ):
             return
-        indices, ordered = pf.attention_rows
-        count = ordered.shape[0]
+        selection = pf.attention_rows
+        count = selection.ordered.shape[0]
         if metadata.num_decode_tokens != count:
             return
         cache = self.index_group.physical_kv_cache(self.index_group_index)
@@ -543,10 +544,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # Join the current KV write and the previous reader of the shared SFA
         # workspace before packing in parallel with the query projection.
         stream.wait_stream(torch.npu.current_stream())
-        pack = _PendingPack(stream, indices, cache, latent[:count], rope[:count])
+        pack = _PendingPack(stream, selection, cache, latent[:count], rope[:count])
         self._pending_pack = pack
         with torch.npu.stream(stream):
-            cache_ops.pack_attention_rows(cache, ordered, pack.latent, pack.rope, self.kv_lora_rank)
+            cache_ops.pack_attention_rows(cache, selection.ordered, pack.latent, pack.rope, self.kv_lora_rank)
 
     def _join_attention_pack(self):
         pack = self._pending_pack
@@ -718,39 +719,50 @@ class AscendHiSparseImpl(AscendSFAImpl):
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
 
         latent, rope, block_table, indices, query_ends = self._workspace(query.dtype)
-        positions = indices.view(1, -1).to(torch.float32)
+        # Join even on a mismatch. A synchronous fallback writes the same
+        # scratch space as the side stream. Core publishes a single immutable
+        # physical index matrix for all members of the ordered decode group.
+        pending = self._join_attention_pack()
+        rows = query.shape[0]
+        shared = None
+        if prefetch is not None and pending is not None and pending.selection is prefetch.attention_rows:
+            # Only one whole decode chunk can share the leader's selection.
+            if rows <= _ATTENTION_CHUNK_ROWS and pending.matches(
+                physical_topk, packed_cache, latent[:rows], rope[:rows]
+            ):
+                shared = pending.selection
+            if self.index_group_index == len(prefetch.staged):
+                prefetch.attention_rows = None
+        positions = indices.view(1, -1).to(torch.float32) if shared is None else None
         outputs = []
         for start in range(0, query.shape[0], _ATTENTION_CHUNK_ROWS):
             end = min(start + _ATTENTION_CHUNK_ROWS, query.shape[0])
             count = end - start
-            # SFA's causal mode derives the valid selection length from KV
-            # lengths. Move invalid entries to the tail while preserving the
-            # selected order and duplicate multiplicity. Reordering valid KV
-            # changes BF16 reductions. Unique FP32 position keys are exact for
-            # supported top-k sizes and avoid integer ArgSort on AiCPU.
-            physical = physical_topk[start:end]
-            keys = positions + (physical < 0).to(torch.float32) * physical.shape[-1]
-            physical = physical.gather(1, keys.sort(dim=-1).indices)
-            valid = physical >= 0
-            valid_lengths = valid.sum(dim=-1, dtype=torch.int32)
             selected_latent, selected_rope = latent[:count], rope[:count]
-            if (
-                prefetch is not None
-                and self._ordered_qli
-                and prefetch.storage.native_control is not None
-                and not self.pcp_enabled
-                and query.dtype == torch.bfloat16
-                and 1 < query.shape[0] <= _ATTENTION_CHUNK_ROWS
-                and (self.topk, self.kv_lora_rank, self.qk_rope_head_dim) == (2048, 512, 64)
-            ):
-                # Core publishes one immutable index matrix per ordered group.
-                # Retain the sorted tensor until all three readers have joined.
-                prefetch.attention_rows = physical_topk, physical
-            # Always rejoin before a fallback writes the same shared workspace.
-            pending = self._join_attention_pack()
-            if pending is None or not pending.matches(physical_topk, packed_cache, selected_latent, selected_rope):
+            if shared is not None:
+                valid_lengths, selected_indices = shared.lengths, shared.sparse_indices
+            else:
+                # Move holes to the tail without changing valid order, duplicates
+                # or BF16 reductions. Unique FP32 keys avoid ArgSort on AiCPU.
+                physical = physical_topk[start:end]
+                keys = positions + (physical < 0).to(torch.float32) * physical.shape[-1]
+                physical = physical.gather(1, keys.sort(dim=-1).indices)
+                valid = physical >= 0
+                valid_lengths = valid.sum(dim=-1, dtype=torch.int32)
                 pack_attention_rows(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
-            selected_indices = torch.where(valid[:, None, :], indices, -1)
+                selected_indices = torch.where(valid[:, None, :], indices, -1)
+                if (
+                    prefetch is not None
+                    and self._ordered_qli
+                    and prefetch.storage.native_control is not None
+                    and not self.pcp_enabled
+                    and query.dtype == torch.bfloat16
+                    and 1 < rows <= _ATTENTION_CHUNK_ROWS
+                    and (self.topk, self.kv_lora_rank, self.qk_rope_head_dim) == (2048, 512, 64)
+                ):
+                    prefetch.attention_rows = PrefetchSelection(
+                        physical_topk, physical, valid_lengths, selected_indices
+                    )
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=query[start:end],
                 key=selected_latent.view(-1, 128, 1, self.kv_lora_rank),

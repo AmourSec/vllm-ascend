@@ -1224,6 +1224,56 @@ def test_ordered_leader_passes_live_writer_slots_and_clears_them_for_mixed_batch
 
 
 class TestOrderedPrefetchDispatch(TestCase):
+    def test_only_matching_followers_reuse_leader_selection(self):
+        from contextlib import nullcontext
+
+        impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+        impl.pcp_enabled = impl.enable_sparse_sfa_c8 = False
+        impl.topk, impl.kv_lora_rank, impl.qk_rope_head_dim, impl.scale = 2048, 512, 64, 1.0
+        ids = torch.full((2, 2048), -1, dtype=torch.int32)
+        cache = torch.empty((1, 128, 576), dtype=torch.bfloat16)
+        query = torch.ones((2, 1, 512), dtype=torch.bfloat16)
+        surface = (
+            torch.empty((2, 2048, 1, 512), dtype=query.dtype),
+            torch.empty((2, 2048, 1, 64), dtype=query.dtype),
+            torch.arange(32).view(2, 16),
+            torch.arange(2048, dtype=torch.int32).view(1, 1, -1),
+            torch.arange(1, 3),
+        )
+        impl._workspace = lambda dtype: surface
+        impl.index_group = NS(physical_kv_cache=lambda i: cache)
+        storage = NS(native_control=object(), stream=Mock())
+        pf = NS(active=True, storage=storage, staged=[True] * 3, attention_rows=None)
+        ops = NS(prefetch=pf, follower=None)
+        impl.hisparse_cache = NS(runtime=NS(cache_ops=ops))
+        metadata = NS(num_prefills=0, num_decode_tokens=2, num_actual_tokens=2)
+        npu = NS(current_stream=Mock(), stream=lambda _: nullcontext())
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(hisparse_ops, "pack_attention_rows") as pack,
+            patch.object(torch.ops._C_ascend, "npu_sparse_flash_attention", return_value=query, create=True) as sfa,
+        ):
+            for step in (1, 2):
+                ids[0, :4] = torch.tensor([step, -1, step, 8])
+                impl._ordered_qli, impl.index_group_index = True, 0
+                ops.follower = None
+                impl._attention_physical(query, query[..., :64], cache, ids, prefetch=pf)
+                selected = sfa.call_args.kwargs["sparse_indices"]
+                self.assertEqual(pack.call_args.args[1][0, :4].tolist(), [step, step, 8, -1])
+                self.assertEqual(selected[0, 0, :4].tolist(), [0, 1, 2, -1])
+                for i in range(3):
+                    impl._ordered_qli, impl.index_group_index = False, i + 1
+                    ops.follower = i
+                    pack.reset_mock()
+                    impl._prefetch_attention(metadata, query.dtype)
+                    current = ids if i != 1 else torch.full_like(ids, -1)
+                    result = impl._attention_physical(query, query[..., :64], cache, current, prefetch=pf)
+                    self.assertEqual(pack.call_count, 2 if i == 1 else 1)
+                    self.assertEqual(sfa.call_args.kwargs["sparse_indices"] is selected, i != 1)
+                    self.assertEqual(result[0].sum().item(), 0 if i == 1 else 512)
+                    self.assertEqual(result[1].sum().item(), 0)
+                self.assertIsNone(pf.attention_rows)
+
     def test_attention_pack_joins_before_reuse_or_fallback(self):
         from contextlib import nullcontext
 
@@ -1238,7 +1288,7 @@ class TestOrderedPrefetchDispatch(TestCase):
         impl._workspace = lambda dtype: (latent, rope)
         events = Mock()
         storage = NS(native_control=object(), stream=events.side)
-        pf = NS(active=True, storage=storage, staged=[True] * 3, attention_rows=(ids, ordered))
+        pf = NS(active=True, storage=storage, staged=[True] * 3, attention_rows=NS(indices=ids, ordered=ordered))
         impl.hisparse_cache = NS(runtime=NS(cache_ops=NS(prefetch=pf, follower=0)))
         metadata = NS(num_prefills=0, num_decode_tokens=2, num_actual_tokens=2)
         npu = NS(current_stream=lambda: events.main, stream=lambda _: nullcontext())
