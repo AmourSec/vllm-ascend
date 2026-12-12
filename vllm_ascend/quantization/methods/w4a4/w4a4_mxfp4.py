@@ -512,6 +512,16 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             if input_dtype in [torch.bfloat16, torch.float16]
             else (torch.bfloat16 if use_bf16 else torch.float16)
         )
+        from vllm.forward_context import get_forward_context, is_forward_context_available
+        if is_forward_context_available():
+            ctx = get_forward_context()
+            job = getattr(ctx, "next_hisparse", None)
+            if job is not None:
+                ctx.next_hisparse = None
+                binding, n, expected, stream, parent_impl = job
+                if binding.active and binding.attention_rows is expected and stream == torch.npu.current_stream():
+                    binding.stage(n)
+                    parent_impl._prior_pack(binding, n)
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=[layer.w2_weight],

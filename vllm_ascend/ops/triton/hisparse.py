@@ -320,6 +320,33 @@ def pack_attention_rows_tiled_kernel(
 
 
 @triton.jit
+def hisparse_repair_current_kernel(cache, ids, slots, latent, rope,
+                                   STRIDE: tl.constexpr, ROWS: tl.constexpr, LIMIT: tl.constexpr,
+                                   SLOT_STRIDE: tl.constexpr):
+    # A write may be selected by more than one row, and more than once.
+    # An invalid slot must never patch padding.
+    tile = tl.program_id(0)
+    idx = tl.arange(0, 128)
+    out = tile * 128 + idx
+    src = tl.load(ids + out)
+    owner = tl.arange(0, 32)
+    writes = tl.load(slots + owner, owner < ROWS, other=-1).to(tl.int32)
+    if SLOT_STRIDE != 128:
+        writes = tl.where(writes >= 0, (writes // 128) * SLOT_STRIDE + writes % 128, -1)
+    found = tl.sum((src[:, None] == writes[None, :]).to(tl.int32), axis=1)
+    hits = (found > 0) & (src >= 0) & (src < LIMIT)
+    pos = tl.min(tl.where(hits, idx, 128), axis=0)
+    while pos < 128:
+        row = tl.load(ids + tile * 128 + pos).to(tl.int64)
+        base = row // 128 * STRIDE + row % 128 * 576
+        i = tl.arange(0, 512)
+        j = tl.arange(0, 64)
+        tl.store(latent + (tile * 128 + pos) * 512 + i, tl.load(cache + base + i))
+        tl.store(rope + (tile * 128 + pos) * 64 + j, tl.load(cache + base + 512 + j))
+        pos = tl.min(tl.where(hits & (idx > pos), idx, 128), axis=0)
+
+
+@triton.jit
 def pack_attention_rows_kernel(
     cache,
     indices,

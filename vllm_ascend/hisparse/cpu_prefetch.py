@@ -238,7 +238,7 @@ class CpuPrefetch:
 
     def stage(self, layer):
         """Start a multi-row refill alongside QKV without waiting for the CPU."""
-        if self.single_row:
+        if self.single_row or self.staged[layer]:
             return
         storage = self.storage
         storage.stream.wait_stream(torch.npu.current_stream())

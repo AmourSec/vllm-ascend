@@ -513,7 +513,38 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if self._pending_pack is not None:
                 self._join_attention_pack()
 
-    def _prefetch_attention(self, metadata, dtype):
+    def _prior_pack(self, pf, n):
+        selection = pf.attention_rows
+        if selection is None or not selection.ordered.is_contiguous():
+            return
+        rows = selection.ordered.shape[0]
+        cache = self.index_group.physical_kv_cache(n + 1)
+        if cache.shape[1:] != (128, 576) or cache.dtype != torch.bfloat16:
+            return
+        latent, rope, *_ = self._workspace(cache.dtype)
+        stream = pf.storage.stream
+        entry = _PendingPack(stream, selection, cache, latent[:rows], rope[:rows])
+        with torch.npu.stream(stream):
+            cache_ops.pack_attention_rows(cache, selection.ordered, entry.latent, entry.rope, self.kv_lora_rank)
+        pf.early = n, entry
+
+    def _join_prior(self, slots):
+        ops = self.hisparse_cache.runtime.cache_ops
+        pf = getattr(ops, "prefetch", None)
+        prior = getattr(pf, "early", None)
+        if prior is None:
+            return None
+        pf.early = None
+        n, pack = prior
+        # Stop all early readers before any new write, including on fallback.
+        torch.npu.current_stream().wait_stream(pack.stream)
+        if ops.follower != n or pf.attention_rows is not pack.selection or slots.numel() != pack.latent.shape[0]:
+            return None
+        if not slots.is_contiguous() or slots.dtype not in (torch.int32, torch.int64):
+            return None
+        return pack
+
+    def _prefetch_attention(self, metadata, dtype, prior=None, slots=None, destination=None):
         if (
             not self.index_group_index
             or self.pcp_enabled
@@ -547,7 +578,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
         pack = _PendingPack(stream, selection, cache, latent[:count], rope[:count])
         self._pending_pack = pack
         with torch.npu.stream(stream):
-            cache_ops.pack_attention_rows(cache, selection.ordered, pack.latent, pack.rope, self.kv_lora_rank)
+            if prior is not None and prior.matches(selection.indices, cache, pack.latent, pack.rope):
+                from vllm_ascend.ops.triton.hisparse import hisparse_repair_current_kernel
+                hisparse_repair_current_kernel[(count * 16,)](
+                    cache, selection.ordered, slots, pack.latent, pack.rope, STRIDE=cache.stride(0), ROWS=count,
+                    LIMIT=cache.size(0)*128, SLOT_STRIDE=destination.stride(0)//576 if cache.is_contiguous() else 128,
+                    multibuffer=False,
+                )
+            else:
+                cache_ops.pack_attention_rows(cache, selection.ordered, pack.latent, pack.rope, self.kv_lora_rank)
 
     def _join_attention_pack(self):
         pack = self._pending_pack
@@ -620,12 +659,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         destination, mapping, num_rows = hisparse_write_target(cache, attn_metadata, num_tokens, slots.numel())
         num_valid_rows = getattr(attn_metadata, "hisparse_num_valid_write_rows", attn_metadata.query_start_loc[-1:])
+        prior = self._join_prior(mapping)
         scatter_packed_kv(latent[:num_rows], rope[:num_rows], destination, mapping, num_valid_rows)
         # The common connector mirrors resident rows after this write. Draft
         # rows are deferred until the next step, and FULL graphs are mirrored
         # by finish_forward after replay.
         finish_hisparse_kv_update(cache, attn_metadata)
-        self._prefetch_attention(attn_metadata, values.dtype)
+        self._prefetch_attention(attn_metadata, values.dtype, prior, mapping, destination)
         return rope, latent
 
     def _store_packed_kv_cache(self, k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata) -> None:
@@ -947,6 +987,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     prefetch=prefetch,
                 )
             )
+            if (prefetch is not None and prefetch.attention_rows is not None
+                    and prefetch.storage.native_control is not None and not prefetch.single_row):
+                from vllm.forward_context import get_forward_context
+                ctx = get_forward_context()
+                nxt = 0 if ops.follower is None else ops.follower + 1
+                if nxt < len(prefetch.staged):
+                    ctx.next_hisparse = (prefetch, nxt, prefetch.attention_rows, torch.npu.current_stream(), self)
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
             query_rope = q_pe[num_decode:] if q_pe is not None else None
