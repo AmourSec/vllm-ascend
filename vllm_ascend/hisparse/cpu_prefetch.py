@@ -41,6 +41,8 @@ class PrefetchSelection(NamedTuple):
     ordered: torch.Tensor
     lengths: torch.Tensor
     sparse_indices: torch.Tensor
+    bounded: torch.Tensor | None = None
+    empty: torch.Tensor | None = None
 
 
 @dataclass

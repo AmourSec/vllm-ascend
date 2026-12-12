@@ -539,8 +539,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
     def _prefetch_attention(self, metadata, dtype):
         if (
-            not self.index_group_index
-            or self.pcp_enabled
+            self.pcp_enabled
+            or not self.index_group_index
             or dtype != torch.bfloat16
             or metadata.num_prefills
             or not metadata.num_actual_tokens
@@ -784,6 +784,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             end = min(start + _ATTENTION_CHUNK_ROWS, query.shape[0])
             count = end - start
             selected_latent, selected_rope = latent[:count], rope[:count]
+            publish_selection = False
             if shared is not None:
                 valid_lengths = shared.lengths
                 selected_indices = shared.ordered.unsqueeze(1) if packed_kv is not None else shared.sparse_indices
@@ -806,9 +807,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     and 1 < rows <= _ATTENTION_CHUNK_ROWS
                     and (self.topk, self.kv_lora_rank, self.qk_rope_head_dim) == (2048, 512, 64)
                 ):
-                    prefetch.attention_rows = PrefetchSelection(
-                        physical_topk, physical, valid_lengths, selected_indices
-                    )
+                    publish_selection = True
+            bounded = shared.bounded if shared is not None else None
+            bounded = valid_lengths.clamp_min(1) if bounded is None else bounded
             if packed_kv is not None:
                 key = key_rope = packed_kv
             else:
@@ -823,7 +824,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 sparse_block_size=1,
                 block_table=block_table[:count],
                 actual_seq_lengths_query=query_ends[:count],
-                actual_seq_lengths_kv=valid_lengths.clamp_min(1),
+                actual_seq_lengths_kv=bounded,
                 query_rope=query_rope[start:end] if self.qk_rope_head_dim else None,
                 key_rope=key_rope,
                 layout_query="TND",
@@ -833,7 +834,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
             )
             if isinstance(result, tuple):
                 result = result[0]
-            result = result.masked_fill((valid_lengths == 0)[:, None, None], 0)
+            empty = shared.empty if shared is not None else None
+            empty = valid_lengths == 0 if empty is None else empty
+            if publish_selection:
+                prefetch.attention_rows = PrefetchSelection(
+                    physical_topk, physical, valid_lengths, selected_indices, bounded, empty
+                )
+            if packed_kv is not None:
+                # The packed operator allocates its own output, distinct from Q and KV.
+                result.masked_fill_(empty[:, None, None], 0)
+            else:
+                result = result.masked_fill(empty[:, None, None], 0)
             outputs.append(result)
         return torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
 

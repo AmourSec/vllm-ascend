@@ -1263,11 +1263,12 @@ class TestOrderedPrefetchDispatch(TestCase):
             impl._prefetch_attention(metadata, query.dtype)
             return impl._attention_physical(query, query[..., :64], current_cache, current_ids, prefetch=pf)
 
+        owned_result = query.clone()
         with (
             patch.object(torch, "npu", npu, create=True),
             patch.object(hisparse_ops, "pack_attention_rows") as pack,
             patch.object(
-                torch.ops._C_ascend, "npu_sparse_flash_attention", return_value=(query, None), create=True
+                torch.ops._C_ascend, "npu_sparse_flash_attention", return_value=(owned_result, None), create=True
             ) as sfa,
         ):
             output = consume(ids, cache)
@@ -1286,6 +1287,8 @@ class TestOrderedPrefetchDispatch(TestCase):
             self.assertEqual(kwargs["sparse_indices"][0, 0, :5].tolist(), [130, 127, 130, 3, -1])
             self.assertEqual(kwargs["actual_seq_lengths_kv"].tolist(), [4, 1])
             self.assertEqual(kwargs["actual_seq_lengths_query"].tolist(), [1, 2])
+            self.assertIs(output, owned_result)
+            self.assertTrue(torch.all(query == 1))
             self.assertTrue(torch.equal(output[0], query[0]))
             self.assertEqual(output[1].count_nonzero().item(), 0)
             for other_ids, other_cache in ((ids.clone(), cache), (ids, cache.clone())):
@@ -1346,6 +1349,10 @@ class TestOrderedPrefetchDispatch(TestCase):
                 ops.follower = None
                 impl._attention_physical(query, query[..., :64], cache, ids, prefetch=pf)
                 selected = sfa.call_args.kwargs["sparse_indices"]
+                bounded = sfa.call_args.kwargs["actual_seq_lengths_kv"]
+                self.assertIs(bounded, pf.attention_rows.bounded)
+                self.assertEqual(bounded.tolist(), [3, 1])
+                self.assertEqual(pf.attention_rows.empty.tolist(), [False, True])
                 self.assertEqual(pack.call_args.args[1][0, :4].tolist(), [step, step, 8, -1])
                 self.assertEqual(selected[0, 0, :4].tolist(), [0, 1, 2, -1])
                 for i in range(3):
@@ -1357,6 +1364,7 @@ class TestOrderedPrefetchDispatch(TestCase):
                     result = impl._attention_physical(query, query[..., :64], cache, current, prefetch=pf)
                     self.assertEqual(pack.call_count, 2 if i == 1 else 1)
                     self.assertEqual(sfa.call_args.kwargs["sparse_indices"] is selected, i != 1)
+                    self.assertEqual(sfa.call_args.kwargs["actual_seq_lengths_kv"] is bounded, i != 1)
                     self.assertEqual(result[0].sum().item(), 0 if i == 1 else 512)
                     self.assertEqual(result[1].sum().item(), 0)
                 self.assertIsNone(pf.attention_rows)

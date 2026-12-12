@@ -184,6 +184,11 @@ def run_case(torch, rows, arena, args):
             ids[:, 4] = refill
             ids[0, 5:] = -1
             ids[0, 7:11] = torch.tensor([127, 128, 255, 256])
+            # Change lengths and empty rows without changing graph addresses.
+            if rows >= 2 and step % 2:
+                ids[1].fill_(-1)
+            if rows >= 4:
+                ids[2, 127 + 2 * (step % 2) :] = -1
             if rows > 2:
                 ids[-1].fill_(-1)
             values.copy_(torch.randn(values.shape, generator=rng, dtype=torch.bfloat16))
