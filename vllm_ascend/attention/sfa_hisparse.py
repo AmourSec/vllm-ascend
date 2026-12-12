@@ -43,7 +43,8 @@ _ATTENTION_CHUNK_ROWS = 32
 
 @dataclass
 class _PendingPack:
-    stream: "torch.npu.Stream"
+    # None reserves a direct read. No split workspace has been written yet.
+    stream: "torch.npu.Stream | None"
     selection: PrefetchSelection
     cache: torch.Tensor
     latent: torch.Tensor
@@ -252,6 +253,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
     _ordered_qli: bool = False
+    _packed_sfa: bool = False
     _observe_plan = None
     _pending_pack: _PendingPack | None = None
 
@@ -288,6 +290,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
+        self._packed_sfa = get_ascend_config().hisparse_packed_sfa and not self._is_mtp_layer
         self._ordered_qli = (
             get_ascend_config().hisparse_ordered_plan
             and self.has_indexer
@@ -513,6 +516,27 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if self._pending_pack is not None:
                 self._join_attention_pack()
 
+    def _can_read_packed(self, cache, selection):
+        """Check graph-static properties before skipping the side-stream pack."""
+        rows = selection.ordered.shape[0]
+        return (
+            self._packed_sfa
+            and not self.enable_sparse_sfa_c8
+            and (self.topk, self.kv_lora_rank, self.qk_rope_head_dim, self.num_kv_heads) == (2048, 512, 64, 1)
+            and 1 < rows <= _ATTENTION_CHUNK_ROWS
+            and cache.dtype == torch.bfloat16
+            and cache.shape[1:] == (128, 576)
+            and 0 < cache.size(0) <= (2**31 - 1) // 128
+            and cache.is_contiguous()
+            and cache.data_ptr() % 32 == 0
+            and selection.ordered.shape == (rows, 2048)
+            and selection.lengths.shape == (rows,)
+            and all(
+                t.dtype == torch.int32 and t.device == cache.device and t.is_contiguous()
+                for t in (selection.ordered, selection.lengths)
+            )
+        )
+
     def _prefetch_attention(self, metadata, dtype):
         if (
             not self.index_group_index
@@ -539,6 +563,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
             return
         cache = self.index_group.physical_kv_cache(self.index_group_index)
         latent, rope, *_ = self._workspace(dtype)
+        if ops.follower == self.index_group_index - 1 and self._can_read_packed(cache, selection):
+            # The main stream writes current KV and joins the layer's historical
+            # refill via prefetch.wait before consuming this selection.
+            self._pending_pack = _PendingPack(None, selection, cache, latent[:count], rope[:count])
+            return
         stream = pf.storage.stream
         # The same stream has already enqueued this layer's historical refill.
         # Join the current KV write and the previous reader of the shared SFA
@@ -552,7 +581,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
     def _join_attention_pack(self):
         pack = self._pending_pack
         if pack is not None:
-            torch.npu.current_stream().wait_stream(pack.stream)
+            if pack.stream is not None:
+                torch.npu.current_stream().wait_stream(pack.stream)
             self._pending_pack = None
         return pack
 
@@ -725,12 +755,27 @@ class AscendHiSparseImpl(AscendSFAImpl):
         pending = self._join_attention_pack()
         rows = query.shape[0]
         shared = None
+        packed_kv = None
         if prefetch is not None and pending is not None and pending.selection is prefetch.attention_rows:
             # Only one whole decode chunk can share the leader's selection.
             if rows <= _ATTENTION_CHUNK_ROWS and pending.matches(
                 physical_topk, packed_cache, latent[:rows], rope[:rows]
             ):
-                shared = pending.selection
+                if pending.stream is not None:
+                    shared = pending.selection
+                elif (
+                    query.ndim == 3
+                    and query.shape[-1] == 512
+                    and (1 <= query.shape[1] <= 64 or query.shape[1] == 128)
+                    and query_rope is not None
+                    and query_rope.shape == (*query.shape[:2], 64)
+                    and query.dtype == query_rope.dtype == torch.bfloat16
+                    and query.device == query_rope.device == packed_cache.device
+                    and rows == pending.selection.ordered.size(0)
+                    and not indices_are_mapped
+                ):
+                    shared = pending.selection
+                    packed_kv = packed_cache.unsqueeze(2)
             if self.index_group_index == len(prefetch.staged):
                 prefetch.attention_rows = None
         positions = indices.view(1, -1).to(torch.float32) if shared is None else None
@@ -740,7 +785,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             count = end - start
             selected_latent, selected_rope = latent[:count], rope[:count]
             if shared is not None:
-                valid_lengths, selected_indices = shared.lengths, shared.sparse_indices
+                valid_lengths = shared.lengths
+                selected_indices = shared.ordered.unsqueeze(1) if packed_kv is not None else shared.sparse_indices
             else:
                 # Move holes to the tail without changing valid order, duplicates
                 # or BF16 reductions. Unique FP32 keys avoid ArgSort on AiCPU.
@@ -763,10 +809,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     prefetch.attention_rows = PrefetchSelection(
                         physical_topk, physical, valid_lengths, selected_indices
                     )
+            if packed_kv is not None:
+                key = key_rope = packed_kv
+            else:
+                key = selected_latent.view(-1, 128, 1, self.kv_lora_rank)
+                key_rope = selected_rope.view(-1, 128, 1, self.qk_rope_head_dim) if self.qk_rope_head_dim else None
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=query[start:end],
-                key=selected_latent.view(-1, 128, 1, self.kv_lora_rank),
-                value=selected_latent.view(-1, 128, 1, self.kv_lora_rank),
+                key=key,
+                value=key,
                 sparse_indices=selected_indices,
                 scale_value=self.scale,
                 sparse_block_size=1,
@@ -774,9 +825,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 actual_seq_lengths_query=query_ends[:count],
                 actual_seq_lengths_kv=valid_lengths.clamp_min(1),
                 query_rope=query_rope[start:end] if self.qk_rope_head_dim else None,
-                key_rope=selected_rope.view(-1, 128, 1, self.qk_rope_head_dim) if self.qk_rope_head_dim else None,
+                key_rope=key_rope,
                 layout_query="TND",
-                layout_kv="PA_BSND",
+                layout_kv="PA_BSND_PACKED" if packed_kv is not None else "PA_BSND",
                 sparse_mode=3,
                 attention_mode=2,
             )

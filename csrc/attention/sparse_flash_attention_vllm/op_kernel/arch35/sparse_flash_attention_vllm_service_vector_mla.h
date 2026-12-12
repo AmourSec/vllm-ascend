@@ -123,6 +123,7 @@ private:
         int64_t s2StartIdx, const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline uint32_t CopyInKvSparse(LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t token0Idx,
         int64_t token1Idx, const RunInfo &runInfo, ConstInfo &constInfo);
+    __aicore__ inline void CopyInPackedRow(LocalTensor<KV_T> dst, int64_t physical, uint32_t capacity);
     __aicore__ inline void CalSparseCalSize(const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline void CopyOutKvUb2Gm(Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm,
         LocalTensor<Q_T> kvOutUb, int64_t dealRow, int64_t s2StartIdx, const RunInfo &runInfo,
@@ -266,6 +267,23 @@ SFAVectorService<TEMPLATE_ARGS>::CopyInSingleKv(LocalTensor<KV_T> kvInUb, int64_
     intriParams.blockLen = constInfo.sparseBlockSize * constInfo.dSizeRope *sizeof(KV_T);
     intriParams.dstStride = 512 / BUFFER_SIZE_BYTE_32B;
     DataCopyPad(kvInUb[startRow * 576 + 512], keyRopeGm[keyOffset * 64], intriParams, padParams); // combineDimAlign
+}
+
+TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
+SFAVectorService<TEMPLATE_ARGS>::CopyInPackedRow(LocalTensor<KV_T> dst, int64_t physical, uint32_t capacity)
+{
+    constexpr uint32_t width = 576;
+    if (likely(physical >= 0 && physical < capacity)) {
+        DataCopy(dst, keyGm[physical * width], width);
+        return;
+    }
+    // Keep a zero row in this ordinal, as in pack_attention_rows. The caller
+    // can clamp an empty sequence to one row, so never expose stale UB data.
+    SetFlag<HardEvent::MTE2_V>(mte2ToV);
+    WaitFlag<HardEvent::MTE2_V>(mte2ToV);
+    Duplicate(dst.template ReinterpretCast<uint16_t>(), static_cast<uint16_t>(0), width);
+    SetFlag<HardEvent::V_MTE3>(vToMte3AttnOutId);
+    WaitFlag<HardEvent::V_MTE3>(vToMte3AttnOutId);
 }
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline
@@ -435,6 +453,19 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
         WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[pingPong]);
         while (dealRow < Min(16, sparseCalSize) && s2 < sparseS2End) { // 拷贝满16行或者遇到-1
             GetRealCmpS2Idx(token0Idx, token1Idx, s2, runInfo, constInfo);
+            if constexpr (KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_PACKED) {
+                // Physical IDs are already in attention order. Never sort a
+                // descending pair for DMA or merge repeated indices.
+                const uint32_t capacity = maxBlockNumPerBatch * blockSize;
+                CopyInPackedRow(stage0OutUb[dealRow * 576], token0Idx, capacity);
+                ++dealRow;
+                if (s2 + 1 < sparseS2End) {
+                    CopyInPackedRow(stage0OutUb[dealRow * 576], token1Idx, capacity);
+                    ++dealRow;
+                }
+                s2 += 2;
+                continue;
+            }
             s2 += 2; // 每次搬运2行
             if (token0Idx == -1 && token1Idx == -1) {
                 meetEnd = true;

@@ -106,6 +106,19 @@ aclnnStatus aclnnSparseFlashAttentionVllmGetWorkspaceSize(
     uint64_t *workspaceSize,
     aclOpExecutor **executor)
 {
+    if (layoutKvOptional != nullptr && std::strcmp(layoutKvOptional, "PA_BSND_PACKED") == 0) {
+        // Reject strided aliases before AutoContiguous can materialize an entire cache.
+        // All three arguments represent the same packed MLA storage. Vec0 reads key only.
+        if (key == nullptr || value == nullptr || keyRopeOptional == nullptr ||
+            !op::IsContiguous(key) || !op::IsContiguous(value) || !op::IsContiguous(keyRopeOptional) ||
+            key->GetStorageAddr() != value->GetStorageAddr() ||
+            key->GetStorageAddr() != keyRopeOptional->GetStorageAddr() ||
+            key->GetViewOffset() != value->GetViewOffset() ||
+            key->GetViewOffset() != keyRopeOptional->GetViewOffset()) {
+            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "PA_BSND_PACKED requires contiguous aliases of one KV cache.");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
     if (returnSoftmaxLse) {
         if (softmaxMax == nullptr || softmaxSum == nullptr) {
             OP_LOGE(ACLNN_ERR_PARAM_NULLPTR, "when returnSoftmaxLse is true, softmaxMax and softmaxSum cannot be nullptr.");
