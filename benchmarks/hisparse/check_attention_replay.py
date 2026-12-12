@@ -97,6 +97,7 @@ def run_case(torch, rows, arena, args):
     rng = torch.Generator().manual_seed(2309 + rows)
     hosts = list(arena.unbind())
     side_expected = not args.expect_main and 1 < rows <= chunk
+    direct = args.packed and args.flat and side_expected
     with ExitStack() as stack:
         mapping = MappedHostTensor(arena, memfabric_device_ptr=arena._hisparse_registration.address_of(arena))
         stack.callback(mapping.close)
@@ -126,6 +127,7 @@ def run_case(torch, rows, arena, args):
             ]
             for impl in impls:
                 impl.index_group = NS(physical_kv_cache=lambda index: views[index])
+                impl._packed_sfa = args.packed and binding is not None
             if binding is not None:
                 for i in range(1, LAYERS):
                     binding.bind(i - 1, mapping, hosts[i], caches[i])
@@ -158,7 +160,7 @@ def run_case(torch, rows, arena, args):
                     )
                 expected = ["main"] * (LAYERS * math.ceil(rows / chunk))
                 if binding is not None and side_expected:
-                    expected = ["main", "side", "side", "side"]
+                    expected = ["main"] if direct else ["main", "side", "side", "side"]
                 if trace != expected:
                     raise AssertionError(f"Unexpected pack streams at {rows=}: {trace} vs {expected}")
                 return results
@@ -207,6 +209,9 @@ def run_case(torch, rows, arena, args):
             packed = ids.gather(1, order)
             for i, (base, test) in enumerate(zip(baseline, observed, strict=True)):
                 prefix = f"{label} L{i + 1}"
+                if direct and i:
+                    # Direct followers must leave the leader's scratch unchanged.
+                    base = (*base[:3], *baseline[0][3:])
                 for key, a, b in zip(("SFA", "latent", "rope", "pack-L", "pack-R"), test, base, strict=True):
                     require_equal(torch, a, b, f"{prefix} {key}")
                 output, latent, rope, selected_l, selected_r = test
@@ -216,6 +221,8 @@ def run_case(torch, rows, arena, args):
                 cache[current] = torch.cat((latent.cpu(), rope.cpu()), dim=-1)
                 cache[refill] = hosts[i][src]
                 require_equal(torch, actual[:, i], cache.view(PAGES, PAGE, WIDTH), f"{prefix} current and refill")
+                if direct and i:
+                    continue
                 wanted = cache[packed.clamp_min(0).long()]
                 wanted[packed < 0] = 0
                 require_equal(torch, selected_l.squeeze(2), wanted[..., :LATENT], f"{prefix} packed latent")
@@ -252,6 +259,7 @@ def run_case(torch, rows, arena, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flat", action="store_true", help="Read each layer from a different offset in one HMA slab")
+    parser.add_argument("--packed", action="store_true", help="Exercise PA_BSND_PACKED on supported cache views")
     parser.add_argument("--rows", nargs="+", type=int, default=[1, 4, 16, 32, 33])
     parser.add_argument("--replays", type=int, default=4)
     parser.add_argument("--expect-main", action="store_true", help="Require main-stream packing even for eligible rows")

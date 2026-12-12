@@ -1130,6 +1130,93 @@ def test_ordered_leader_passes_live_writer_slots_and_clears_them_for_mixed_batch
 
 
 class TestOrderedPrefetchDispatch(TestCase):
+    def test_packed_sfa_reuses_ordered_ids_and_falls_back_before_dispatch(self):
+        from contextlib import nullcontext
+
+        impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+        impl.index_group_index = 3
+        impl._packed_sfa = True
+        impl.pcp_enabled = impl.enable_sparse_sfa_c8 = False
+        impl.topk, impl.kv_lora_rank, impl.qk_rope_head_dim, impl.num_kv_heads = 2048, 512, 64, 1
+        impl.scale = 1.0
+        ids = torch.full((2, 2048), -1, dtype=torch.int32)
+        ids[0, :5] = torch.tensor([130, -1, 127, 130, 3])
+        ordered = torch.full_like(ids, -1)
+        ordered[0, :4] = torch.tensor([130, 127, 130, 3])
+        indices = torch.arange(2048, dtype=torch.int32).view(1, 1, -1)
+        selection = sfa_hisparse.PrefetchSelection(
+            ids, ordered, torch.tensor([4, 0], dtype=torch.int32), torch.where(ordered[:, None] >= 0, indices, -1)
+        )
+        cache = torch.empty((3, 128, 576), dtype=torch.bfloat16)[1:]
+        query = torch.ones((2, 64, 512), dtype=torch.bfloat16)
+        surface = (
+            torch.empty((2, 2048, 1, 512), dtype=query.dtype),
+            torch.empty((2, 2048, 1, 64), dtype=query.dtype),
+            torch.arange(32, dtype=torch.int32).view(2, 16),
+            indices,
+            torch.arange(1, 3, dtype=torch.int32),
+        )
+        impl._workspace = lambda dtype: surface
+        impl.index_group = NS(physical_kv_cache=lambda i: cache)
+        storage = NS(native_control=object(), stream=Mock())
+        pf = NS(active=True, storage=storage, staged=[True] * 3, attention_rows=None)
+        impl.hisparse_cache = NS(runtime=NS(cache_ops=NS(prefetch=pf, follower=2)))
+        metadata = NS(num_prefills=0, num_decode_tokens=2, num_actual_tokens=2)
+        npu = NS(current_stream=Mock(), stream=lambda _: nullcontext())
+
+        def consume(current_ids, current_cache):
+            pf.attention_rows = selection
+            impl._prefetch_attention(metadata, query.dtype)
+            return impl._attention_physical(query, query[..., :64], current_cache, current_ids, prefetch=pf)
+
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(hisparse_ops, "pack_attention_rows") as pack,
+            patch.object(
+                torch.ops._C_ascend, "npu_sparse_flash_attention", return_value=(query, None), create=True
+            ) as sfa,
+        ):
+            output = consume(ids, cache)
+            pack.assert_not_called()
+            storage.stream.wait_stream.assert_not_called()
+            npu.current_stream.assert_not_called()
+            self.assertIsNone(pf.attention_rows)
+            self.assertIsNone(impl._pending_pack)
+            kwargs = sfa.call_args.kwargs
+            self.assertEqual(kwargs["layout_kv"], "PA_BSND_PACKED")
+            self.assertIs(kwargs["key"], kwargs["value"])
+            self.assertIs(kwargs["key"], kwargs["key_rope"])
+            self.assertEqual(kwargs["key"].shape, (2, 128, 1, 576))
+            self.assertEqual(kwargs["key"].data_ptr(), cache.data_ptr())
+            self.assertEqual(kwargs["sparse_indices"].data_ptr(), ordered.data_ptr())
+            self.assertEqual(kwargs["sparse_indices"][0, 0, :5].tolist(), [130, 127, 130, 3, -1])
+            self.assertEqual(kwargs["actual_seq_lengths_kv"].tolist(), [4, 1])
+            self.assertEqual(kwargs["actual_seq_lengths_query"].tolist(), [1, 2])
+            self.assertTrue(torch.equal(output[0], query[0]))
+            self.assertEqual(output[1].count_nonzero().item(), 0)
+            for other_ids, other_cache in ((ids.clone(), cache), (ids, cache.clone())):
+                pack.reset_mock()
+                consume(other_ids, other_cache)
+                pack.assert_called_once()
+                self.assertEqual(sfa.call_args.kwargs["layout_kv"], "PA_BSND")
+                self.assertEqual(sfa.call_args.kwargs["sparse_indices"][0, 0, :5].tolist(), [0, 1, 2, 3, -1])
+            # An unsupported HMA stride must retain the original asynchronous pack.
+            cache = torch.empty((4, 128, 576), dtype=torch.bfloat16)[::2]
+            pack.reset_mock()
+            consume(ids, cache)
+            pack.assert_called_once()
+            storage.stream.wait_stream.assert_called_once()
+            self.assertEqual(sfa.call_args.kwargs["layout_kv"], "PA_BSND")
+            # Capture/launch errors are fatal. A retry could reuse in-flight buffers.
+            cache = cache.contiguous()
+            pack.reset_mock()
+            sfa.side_effect = RuntimeError("unsupported layout")
+            with self.assertRaisesRegex(RuntimeError, "unsupported layout"):
+                consume(ids, cache)
+            pack.assert_not_called()
+            self.assertIsNone(impl._pending_pack)
+            self.assertIsNone(pf.attention_rows)
+
     def test_only_matching_followers_reuse_leader_selection(self):
         from contextlib import nullcontext
 

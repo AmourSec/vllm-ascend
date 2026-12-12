@@ -15,6 +15,7 @@
 
 #include <map>
 #include <vector>
+#include <cstring>
 #include <numeric>
 #include <algorithm>
 #include <graph/utils/type_utils.h>
@@ -34,6 +35,15 @@ namespace optiling {
 constexpr uint32_t PRE_LOAD_NUM = 2;
 constexpr uint32_t BLOCK_TABLE_ELEM_BYTE = 4;
 constexpr int32_t SPARSE_MODE_BAND = 4;
+constexpr char PACKED_KV_LAYOUT[] = "PA_BSND_PACKED";
+constexpr uint32_t PACKED_BLOCK_SIZE = 128;
+constexpr uint32_t PACKED_HEAD_DIM = 576;
+constexpr uint32_t PACKED_TOPK = 2048;
+
+static bool IsPackedKv(const SFAParaInfo &params)
+{
+    return params.layoutKV != nullptr && std::strcmp(params.layoutKV, PACKED_KV_LAYOUT) == 0;
+}
 
 static const std::string QUERY_NAME = "query";
 static const std::string KEY_NAME = "key";
@@ -253,7 +263,10 @@ void SFAMlaTiling::GenTilingKey()
     uint32_t inputKvType = static_cast<uint32_t>(sfaInfo_->inputKvType);
     uint32_t outputType = static_cast<uint32_t>(sfaInfo_->outputType);
     uint32_t layoutQuery = static_cast<uint32_t>(sfaInfo_->qLayout);
-    uint32_t layoutKV = static_cast<uint32_t>(sfaInfo_->kvLayout);
+    // Keep the PA shape and sequence rules, but never send physical IDs to a
+    // PA_BSND kernel. An older operator package must reject the new key.
+    uint32_t layoutKV = IsPackedKv(sfaInfo_->opParamInfo) ? SFA_LAYOUT_PA_BSND_PACKED :
+        static_cast<uint32_t>(sfaInfo_->kvLayout);
     uint32_t pageAttention = 0U;
     if (sfaInfo_->kvLayout == SFALayout::PA_BSND) {
         pageAttention = 1U;
@@ -355,7 +368,10 @@ void SFAMlaTiling::FillTilingBaseParamsMla()
     tilingData_.baseParams.set_seqSize(sfaInfo_->s2Size);
     tilingData_.baseParams.set_qSeqSize(sfaInfo_->s1Size);
     tilingData_.baseParams.set_blockSize(sfaInfo_->blockSize);
-    tilingData_.baseParams.set_maxBlockNumPerBatch(sfaInfo_->maxBlockNumPerBatch);
+    // Each packed query addresses all physical pages. This limit is used for
+    // addressing only. seqSize and split calculations still use the logical K.
+    tilingData_.baseParams.set_maxBlockNumPerBatch(IsPackedKv(sfaInfo_->opParamInfo) ?
+        sfaInfo_->totalBlockNum : sfaInfo_->maxBlockNumPerBatch);
     tilingData_.baseParams.set_scaleValue(sfaInfo_->scaleValue);
     tilingData_.baseParams.set_nNumOfQInOneGroup(sfaInfo_->n1Size / sfaInfo_->n2Size);
     tilingData_.baseParams.set_actualLenDimsQ(sfaInfo_->actualLenDimsQ);
@@ -1182,6 +1198,18 @@ ge::graphStatus SFATilingCheck::CheckVAndKRopeShapeForPageAttention()
     shapeParams.Bn = blockNum;
     shapeParams.N = n2Size_;
     shapeParams.Bs = blockSize_;
+    if (IsPackedKv(opParamInfo_)) {
+        OP_CHECK_IF(blockNum > INT32_MAX / PACKED_BLOCK_SIZE,
+            OP_LOGE(opName_, "Packed KV capacity exceeds the signed int32 physical index range."),
+            return ge::GRAPH_FAILED);
+        shapeParams.D = PACKED_HEAD_DIM;
+        if (CompareShape(shapeParams, keyShapeCmp_, kvLayout_, KEY_NAME) != ge::GRAPH_SUCCESS ||
+            CompareShape(shapeParams, valueShapeCmp_, kvLayout_, VALUE_NAME) != ge::GRAPH_SUCCESS ||
+            CompareShape(shapeParams, keyRopeShapeCmp_, kvLayout_, KEY_ROPE_NAME) != ge::GRAPH_SUCCESS) {
+            return ge::GRAPH_FAILED;
+        }
+        return ge::GRAPH_SUCCESS;
+    }
     shapeParams.D = vHeadDim_;
     shapeParams.T = kvTSize_;
     if (CompareShape(shapeParams, valueShapeCmp_, kvLayout_, VALUE_NAME) != ge::GRAPH_SUCCESS) {
@@ -1413,6 +1441,16 @@ ge::graphStatus SFATilingCheck::CheckFeatureMlaNoquantPa() const
 {
     if (kvStorageMode_ != KvStorageMode::PAGE_ATTENTION) {
         return ge::GRAPH_SUCCESS;
+    }
+    if (IsPackedKv(opParamInfo_)) {
+        OP_CHECK_IF(!isA5_ || inputQType_ != ge::DT_BF16 || inputKvType_ != ge::DT_BF16 ||
+            outputType_ != ge::DT_BF16 || qLayout_ != SFALayout::TND || qTSize_ != bSize_ ||
+            blockSize_ != PACKED_BLOCK_SIZE || maxBlockNumPerBatch_ != PACKED_TOPK / PACKED_BLOCK_SIZE ||
+            sparseBlockSize_ != 1 || sparseBlockCount_ != PACKED_TOPK || s2Size_ != PACKED_TOPK ||
+            sfaInfo_.sparseMode != 3 || sfaInfo_.attentionMode != 2 || sfaInfo_.returnSoftmaxLse,
+            OP_LOGE(opName_, "PA_BSND_PACKED requires A5 BF16 TND MLA decode with 128-row pages, "
+                "one query per sequence, 2048 selected rows, sparse mode 3 and no LSE."),
+            return ge::GRAPH_FAILED);
     }
 
     OP_CHECK_IF(blockSize_ <= 0 || blockSize_ > static_cast<int32_t>(MAX_BLOCK_SIZE),
@@ -1804,6 +1842,7 @@ ge::graphStatus SFAInfoParser::GetKvLayout()
     const map<string, SFALayout> layoutKVMap = {
         {"BSND",        SFALayout::BSND},
         {"PA_BSND",     SFALayout::PA_BSND},
+        {PACKED_KV_LAYOUT, SFALayout::PA_BSND},
         {"TND",         SFALayout::TND}
     };
 
@@ -1895,7 +1934,7 @@ ge::graphStatus SFAInfoParser::GetValueHeadDim()
 {
     // 获取vHeadDim基准值
     // 以value的D维度为基准
-    vHeadDim_ = GetAxisNum(valueShape_, SFAAxis::D, kvLayout_);
+    vHeadDim_ = IsPackedKv(opParamInfo_) ? 512U : GetAxisNum(valueShape_, SFAAxis::D, kvLayout_);
     return ge::GRAPH_SUCCESS;
 }
 
