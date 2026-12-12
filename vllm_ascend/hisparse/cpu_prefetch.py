@@ -34,6 +34,15 @@ class _DeviceBuffers(NamedTuple):
     control: torch.Tensor
 
 
+class PrefetchSelection(NamedTuple):
+    """One ordered decode selection, live only through this group's followers."""
+
+    indices: torch.Tensor
+    ordered: torch.Tensor
+    lengths: torch.Tensor
+    sparse_indices: torch.Tensor
+
+
 @dataclass
 class _PrefetchGeometry:
     storage: PrefetchStorage | None = None
@@ -141,7 +150,7 @@ class CpuPrefetch:
         self.jobs = {}
         self.ticket_ids = {}
         self.pending = None
-        self.attention_rows: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.attention_rows: PrefetchSelection | None = None
         self.single_row = False
 
     def bind(self, layer, mapping, host, hot):
