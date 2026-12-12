@@ -447,25 +447,49 @@ def _profile_window(model, name):
 
 
 def decode(
-    engine, prompts, sampling, warmup_steps, verify=None, begin_verify=None, profile=None, audit_emissions=False
+    engine,
+    prompts,
+    sampling,
+    warmup_steps,
+    verify=None,
+    begin_verify=None,
+    profile=None,
+    audit_emissions=False,
+    required_prefix=None,
 ):
     """Measure synchronous engine calls only while all requests are decoding."""
     with ExitStack() as stack:
-        return _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack, audit_emissions)
+        return _decode(
+            engine,
+            prompts,
+            sampling,
+            warmup_steps,
+            verify,
+            begin_verify,
+            profile,
+            stack,
+            audit_emissions,
+            required_prefix,
+        )
 
 
-def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack, audit_emissions):
+def _decode(
+    engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack, audit_emissions, required_prefix
+):
     ids = [f"bench-{i}" for i in range(len(prompts))]
     for rid, prompt in zip(ids, prompts):
         engine.add_request(rid, prompt, sampling)
     tokens = {rid: [] for rid in ids}
     finished = set()
     first_output_steps = [None] * len(ids)
+    cached = {}
     step_index = 0
     samples = []
     decode_emitted_tokens = []
     timed = verify is None and profile is None
     while engine.has_unfinished_requests():
+        if required_prefix is not None and len(cached) < len(ids) and step_index >= 2 * len(ids) + 2:
+            raise RuntimeError("Shared prefix admission stalled")
         full_batch = not finished and all(tokens.values())
         if full_batch and begin_verify is not None:
             begin_verify()
@@ -481,6 +505,12 @@ def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profi
             current = list(output.outputs[0].token_ids)
             if current and not tokens[rid]:
                 first_output_steps[ids.index(rid)] = step_index
+                if required_prefix is not None:
+                    if output.num_cached_tokens != required_prefix:
+                        raise RuntimeError(
+                            f"{rid}: expected {required_prefix} cached tokens, got {output.num_cached_tokens}"
+                        )
+                    cached[rid] = output.num_cached_tokens
             emitted += len(current) - len(tokens[rid])
             tokens[rid] = current
             if output.finished:
@@ -515,7 +545,10 @@ def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profi
         return {"token_ids": list(tokens.values()), "profiled_steps": samples, "first_output_steps": first_output_steps}
     if not samples:
         raise RuntimeError("No steady full-batch decode steps. Increase --output-len or reduce --warmup-steps.")
-    return {"token_ids": [tokens[rid] for rid in ids], "steps": samples, "first_output_steps": first_output_steps}
+    result = {"token_ids": [tokens[rid] for rid in ids], "steps": samples, "first_output_steps": first_output_steps}
+    if required_prefix is not None:
+        result["cached_tokens"] = [cached[rid] for rid in ids]
+    return result
 
 
 def summarize(samples, batch):

@@ -4,6 +4,7 @@
 import io
 import json
 import runpy
+import sys
 import unittest
 from copy import deepcopy
 from functools import partial
@@ -20,6 +21,27 @@ summarize = _SCRIPT["summarize"]
 
 
 class TestGlm52Benchmark(unittest.TestCase):
+    def test_shared_mtp_guards_kv_capacity_and_peak_reservations(self):
+        bench = Path(__file__).resolve().parents[4] / "benchmarks/hisparse"
+        with patch.object(sys, "path", [str(bench), *sys.path]), patch("builtins.print"):
+            shared = runpy.run_path(str(bench / "benchmark_shared_mtp.py"))
+            capacity = shared["capacity"]
+            self.assertEqual(capacity(16, 7)["device_blocks"], 13720)
+            with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                capacity(16, 7, kv_gib=4.75)
+            torch = Mock()
+            gib = 1 << 30
+            torch.npu.mem_get_info.return_value = (15 * gib, 92 * gib)
+            torch.npu.memory_reserved.return_value = 67 * gib
+            torch.npu.max_memory_reserved.return_value = 73 * gib
+            torch.npu.memory_allocated.return_value = 66 * gib
+            torch.npu.max_memory_allocated.return_value = 70 * gib
+            with self.assertRaisesRegex(RuntimeError, "headroom"):
+                shared["memory_check"](torch, "before_B16", 14)
+            torch.npu.max_memory_reserved.return_value = 71 * gib
+            shared["memory_check"](torch, "before_B16", 14, trim=True)
+            torch.npu.empty_cache.assert_called_once()
+
     def test_mtp_cli_matches_ordered_hot_capacity_and_verification_graph(self):
         main = _SCRIPT["main"]
         argv = ["bench", "run", "model", "out.json", "--ordered", "--verify-copy", "--batch", "2", "--mtp"]
@@ -510,6 +532,26 @@ class TestGlm52Benchmark(unittest.TestCase):
         self.assertEqual(summary["step_p50_ms"], 3)
         self.assertEqual(summary["tpot_ms"], 2)
         self.assertEqual(summary["tokens_per_second"], 1000)
+
+    def test_shared_prefix_must_be_reused_by_every_request(self):
+        def output(index, length, cached):
+            return SimpleNamespace(
+                request_id=f"bench-{index}",
+                outputs=[SimpleNamespace(token_ids=[index] * length)],
+                finished=length == 3,
+                num_cached_tokens=cached,
+            )
+
+        engine = Mock()
+        engine.has_unfinished_requests.side_effect = [True] * 3 + [False]
+        engine.step.side_effect = [[output(1, n, 128), output(0, n, 128)] for n in range(1, 4)]
+        sampling = SimpleNamespace(max_tokens=3)
+        result = decode(engine, ["a", "a"], sampling, warmup_steps=0, required_prefix=128)
+        self.assertEqual(result["cached_tokens"], [128, 128])
+        engine.has_unfinished_requests.side_effect = [True]
+        engine.step.side_effect = [[output(0, 1, 128), output(1, 1, 0)]]
+        with self.assertRaisesRegex(RuntimeError, "bench-1: expected 128"):
+            decode(engine, ["a", "a"], sampling, warmup_steps=0, required_prefix=128)
 
     def test_comparison_requires_same_workload_and_every_token(self):
         baseline = {
