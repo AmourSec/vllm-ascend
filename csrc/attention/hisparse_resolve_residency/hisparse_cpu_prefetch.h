@@ -229,7 +229,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
     const bool cpu_mapped_;
     int64_t* flag_;
     aclrtContext context_{};
-    aclrtStream recovery_{};
+    aclrtStream worker_stream_{};
     const PrefetchValueOps ops_;
     DriverCopy copy_;
     const int device_;
@@ -327,13 +327,13 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         // Only the status-only copy failed. Nothing has signalled the wait,
         // so the recovery stream can safely publish status and then ready.
         recoveries_.fetch_add(1, std::memory_order_relaxed);
-        auto rc = ops_.write(reinterpret_cast<void*>(dst), status, 0, recovery_);
-        if (rc == ACL_SUCCESS) rc = ops_.write(job.ready_address(), ready, 0, recovery_);
-        if (rc == ACL_SUCCESS) rc = aclrtSynchronizeStream(recovery_);
+        auto rc = ops_.write(reinterpret_cast<void*>(dst), status, 0, worker_stream_);
+        if (rc == ACL_SUCCESS) rc = ops_.write(job.ready_address(), ready, 0, worker_stream_);
+        if (rc == ACL_SUCCESS) rc = aclrtSynchronizeStream(worker_stream_);
         if (rc != ACL_SUCCESS) fail_closed("could not publish completion on recovery stream", rc);
     }
 
-    static bool write_grouped_rows(const Batch& batch, size_t& used) noexcept
+    bool write_grouped_rows(const Batch& batch, size_t& used) noexcept
     {
         const auto& first = *batch[0];
         const size_t capacity = first.capacity_ / batch.size();
@@ -355,36 +355,34 @@ class PrefetchWorker final : public torch::CustomClassHolder {
             used += count;
         }
         if (!used) return true;
-        size_t bytes = used * batch.size() * width;
-        uint64_t src = reinterpret_cast<uint64_t>(first.header_ + CpuPrefetch::HEADER);
-        uint64_t dst = first.destination_ + CpuPrefetch::HEADER;
-        return first.writer_(&dst, &src, &bytes, 1) == 0;
+        const size_t bytes = used * batch.size() * width;
+        auto* dst = reinterpret_cast<void*>(first.destination_ + CpuPrefetch::HEADER);
+        return aclrtMemcpyAsync(dst, bytes, first.header_ + CpuPrefetch::HEADER, bytes,
+                                ACL_MEMCPY_HOST_TO_DEVICE, worker_stream_) == ACL_SUCCESS;
     }
 
     void complete_grouped(const Batch& batch) noexcept
     {
         size_t used = 0;
         const bool success = write_grouped_rows(batch, used);
+        // Order the ready word after the payload on the worker's private
+        // stream. The graph never waits here: it can still take the MTE path.
+        // Drain even on rejection before reusing the pinned packet or retiring
+        // the ticket. An ambiguous publication must never be retried.
+        auto rc = ops_.write(batch[0]->ready_address(), success ? 1 : 2, 0, worker_stream_);
+        if (rc == ACL_SUCCESS) rc = aclrtSynchronizeStream(worker_stream_);
+        if (rc != ACL_SUCCESS) fail_closed("grouped payload or ready publication", rc);
         for (const auto& job : batch) {
             job->calls_.fetch_add(1, std::memory_order_relaxed);
             if (!success) job->fallbacks_.fetch_add(1, std::memory_order_relaxed);
             else if (used) job->rows_.fetch_add(used, std::memory_order_relaxed);
         }
-        // The reserve kernel cleared ready before dispatch. One word publishes
-        // the result for all three layers, including rejection of a partial DMA.
-        const auto& first = *batch[0];
-        const uint64_t ready = success ? 1 : 2;
-        auto* source = first.header_ + CpuPrefetch::READY_OFFSET;
-        std::memcpy(source, &ready, sizeof(ready));
-        const auto rc = copy_(first.destination_ + CpuPrefetch::READY_OFFSET, sizeof(ready),
-                              reinterpret_cast<uint64_t>(source), sizeof(ready));
-        if (rc != 0) fail_closed("ambiguous grouped ready publication", rc);
     }
 
     void run() noexcept
     {
         auto rc = aclrtSetCurrentContext(context_);
-        if (rc == ACL_SUCCESS) rc = aclrtCreateStream(&recovery_);
+        if (rc == ACL_SUCCESS) rc = aclrtCreateStream(&worker_stream_);
         {
             std::lock_guard<std::mutex> guard(lock_);
             start_error_ = rc;
@@ -443,7 +441,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
             if (epoch_mode) completed_ticket_.store(ticket, std::memory_order_release);
             else legacy_active_.store(false, std::memory_order_release);
         }
-        (void)aclrtDestroyStream(recovery_);
+        (void)aclrtDestroyStream(worker_stream_);
     }
 
     static bool overlaps(const at::Tensor& a, const at::Tensor& b)
