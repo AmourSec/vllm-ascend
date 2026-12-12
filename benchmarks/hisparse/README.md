@@ -576,3 +576,6 @@ ABBA 计时命令、各层 miss KV 实际消费比例和 CPU 驱动调用与 NPU
 [Open-SWE 真实输入下的共享前缀对照](shared_context.md) 使用 18 层 GLM-5.2、
 128,000 个输入 token 和 B4、B8、B16，记录了显存门槛、各层预取覆盖率、
 H2D 与计算重叠及端到端解码时延。
+
+[相对纯 MTE 直读 DDR 的同卡对照](mte_comparison.md) 在共享输入下只开关 CPU 合包预取，
+分别比较满批解码时延、纯 MTE 已有的计算重叠和 CPU 预取额外减少的设备回填时间。

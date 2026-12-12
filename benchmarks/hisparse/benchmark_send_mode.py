@@ -24,6 +24,20 @@ class SendWorker:
 
     def send_snapshot(self, mode, diagnose):
         _, names = CopyAuditWorker._audit_targets()
+        if mode == "mte":
+            if diagnose or any(layer.cache_ops.prefetch is not None for layer in names):
+                raise RuntimeError("MTE baseline must not use CPU prefetch or send diagnostics")
+            # The GLM-18 shared-prefix benchmark also has an unordered group at 2-5.
+            # Validate only the three complete ordered groups, including follower order.
+            groups = []
+            for layer in names:
+                if not layer.is_group_leader or layer.cache_ops.workspace.ordered is None:
+                    continue
+                members = (layer, *layer.index_group.followers)
+                groups.append([int(names[m].split(".layers.")[1].split(".")[0]) for m in members])
+            if sorted(groups) != [[6, 7, 8, 9], [10, 11, 12, 13], [14, 15, 16, 17]]:
+                raise RuntimeError(f"Unexpected ordered IndexShare groups for the MTE baseline: {groups}")
+            return {}
         drained = set()
         layers = {}
         for runtime in names:
@@ -139,17 +153,18 @@ def run_window(model, prompts, sampling, args, steps, profiling=False):
         if len(first) == len(ids):
             warmup -= 1
         advance()
+    timed = not args.diagnose and not profiling
     before = snapshot()
     first_step = step
     with _profile_window(model, "send_mode") if profiling else nullcontext():
         for _ in range(steps):
             previous = [len(tokens[rid]) for rid in ids]
-            outputs, ns = advance(record=not args.diagnose)
+            outputs, ns = advance(record=timed)
             if done or {o.request_id for o in outputs} != set(ids):
                 raise ValueError("Interrupted full-batch window")
             if any(len(tokens[rid]) - old != 1 for rid, old in zip(ids, previous, strict=True)):
                 raise ValueError("Expected exactly one token per request and step")
-            if not args.diagnose:
+            if timed:
                 samples.append(dict(ms=ns / 1e6, tokens=len(ids)))
     layers = difference(before, snapshot(), steps, args.diagnose)
     while engine.has_unfinished_requests():

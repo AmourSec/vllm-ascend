@@ -36,7 +36,7 @@ def capacity(batch):
 
 def budget(torch, phase, minimum):
     torch.npu.synchronize()
-    if phase.startswith(("probe_", "before_B")):
+    if phase.startswith(("probe_", "before_B", "before_trace_B")):
         # Release unused variable-size prefill tiles before checking decode headroom.
         print("Before trim", phase, torch.npu.mem_get_info(0)[0], torch.npu.memory_allocated(0), flush=True)
         torch.npu.empty_cache()
@@ -80,9 +80,13 @@ def main():
     p.add_argument("dataset", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--line", type=int, default=20)
-    p.add_argument("--mode", choices=["grouped", "layerwise"], required=True)
-    p.add_argument("--diagnose", action="store_true")
+    p.add_argument("--mode", choices=["mte", "grouped", "layerwise"], required=True)
+    capture = p.add_mutually_exclusive_group()
+    capture.add_argument("--diagnose", action="store_true")
+    capture.add_argument("--timeline", action="store_true", help="Trace each batch after all pure timing windows")
     cli = p.parse_args()
+    if cli.mode == "mte" and cli.diagnose:
+        p.error("MTE has no CPU sender diagnostics. Use --timeline for device profiling.")
     config = json.loads((cli.model / "config.json").read_text())
     if config["num_hidden_layers"] != 18 or config["index_topk"] != 2048:
         raise ValueError("Use the validated 18-layer GLM-5.2 checkpoint")
@@ -105,7 +109,7 @@ def main():
         host_pool_gib=HOST_GIB,
         max_num_batched_tokens=256,
         ordered=True,
-        cpu_prefetch=True,
+        cpu_prefetch=cli.mode != "mte",
         verify_copy=False,
         eager=False,
         tp=1,
@@ -132,6 +136,7 @@ def main():
     args.batch = max(BATCHES)
     options = engine_options(args)
     options["compilation_config"]["cudagraph_capture_sizes"] = list(BATCHES)
+    options["additional_config"]["hisparse_cpu_prefetch"] = args.cpu_prefetch
     options["additional_config"]["hisparse_cpu_prefetch_layerwise"] = cli.mode == "layerwise"
     worker = MeasuredSendWorker if cli.diagnose else SendWorker
     options["worker_extension_cls"] = f"benchmark_send_mode.{worker.__name__}"
@@ -180,6 +185,20 @@ def main():
                 with output.with_suffix(".profile.json").open("x") as f:
                     json.dump(report, f)
                 memory.append(budget(torch, f"trace_B{batch}", 3))
+        if cli.timeline:
+            # Keep all profiler initialization and data collection after the last timed batch.
+            for batch in BATCHES:
+                args.batch = batch
+                budget(torch, f"before_trace_B{batch}", 3.5)
+                output = cli.output.parent / f"b{batch}" / "results" / cli.output.name
+                wrapper = TraceWindow(model, output.parent / f"trace_{output.stem}")
+                prompts = [TokensPrompt(prompt_token_ids=list(ids)) for _ in range(batch)]
+                window = run_window(wrapper, prompts, sampling, args, args.steps, profiling=True)
+                profiled = json.loads(output.read_bytes())
+                profiled["profile"] = window
+                with output.with_suffix(".profile.json").open("x") as f:
+                    json.dump(profiled, f)
+                budget(torch, f"trace_B{batch}", 3)
     finally:
         model.llm_engine.engine_core.shutdown()
 

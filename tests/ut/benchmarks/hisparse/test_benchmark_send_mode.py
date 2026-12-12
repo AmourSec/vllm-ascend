@@ -132,7 +132,7 @@ class TestSendMode(unittest.TestCase):
         self.before = {"7": dict(worker=(4, 20, 1), device=(4, 17, 3), histories={2: warmup})}
         self.after = {"7": dict(worker=(5, 27, 1), device=(6, 22, 6), histories={2: warmup + self.record})}
 
-    def window(self, change_step=None, cached=None):
+    def window(self, change_step=None, cached=None, profiling=False):
         model = Mock()
         engine = model.llm_engine
         # The second request starts one step later, then each produces seven tokens.
@@ -157,7 +157,51 @@ class TestSendMode(unittest.TestCase):
             return [self.before if len(self.boundaries) == 1 else self.after]
 
         model.collective_rpc.side_effect = snapshot
-        return run_window(model, ["a", "b"], None, self.args, steps=2)
+        return run_window(model, ["a", "b"], None, self.args, steps=2, profiling=profiling)
+
+    def test_mte_snapshot_requires_ordered_plan_and_no_prefetch(self):
+        worker = _SCRIPT["SendWorker"]()
+        # Layers 2-5 also share indices but use an indexer without the ordered path.
+        layers = [Mock() for _ in range(18)]
+        for i, layer in enumerate(layers):
+            layer.is_group_leader = i in (0, 1, 2, 6, 10, 14)
+            layer.cache_ops.prefetch = None
+            layer.cache_ops.workspace.ordered = Mock() if i >= 6 else None
+            layer.index_group.followers = layers[i + 1 : i + 4] if i >= 2 and layer.is_group_leader else []
+        leader, follower = layers[10:12]
+        targets = (None, {layer: f"model.layers.{i}.attn" for i, layer in enumerate(layers)})
+        with patch.object(_SCRIPT["CopyAuditWorker"], "_audit_targets", return_value=targets):
+            self.assertEqual(worker.send_snapshot("mte", False), {})
+            with self.assertRaisesRegex(RuntimeError, "diagnostics"):
+                worker.send_snapshot("mte", True)
+            follower.cache_ops.prefetch = Mock()
+            with self.assertRaisesRegex(RuntimeError, "CPU prefetch"):
+                worker.send_snapshot("mte", False)
+            follower.cache_ops.prefetch = None
+            leader.index_group.followers.reverse()
+            with self.assertRaisesRegex(RuntimeError, "ordered IndexShare"):
+                worker.send_snapshot("mte", False)
+            leader.index_group.followers.reverse()
+            leader.cache_ops.workspace.ordered = None
+            with self.assertRaisesRegex(RuntimeError, "ordered IndexShare"):
+                worker.send_snapshot("mte", False)
+
+    def test_mte_window_and_separate_profiler(self):
+        self.args.mode = "mte"
+        self.before, self.after = {}, {}
+        timed = self.window()
+        self.assertEqual(timed["layers"], {})
+        self.assertEqual(len(timed["samples"]), 2)
+        capture = Mock(return_value=_SCRIPT["nullcontext"]())
+        with (
+            patch.dict(run_window.__globals__, _profile_window=capture),
+            patch.object(_SCRIPT["time"], "perf_counter_ns", side_effect=AssertionError("timed profiling")),
+        ):
+            profile = self.window(profiling=True)
+        capture.assert_called_once()
+        self.assertNotIn("samples", profile)
+        self.assertNotIn("summary", profile)
+        self.assertEqual(profile["token_ids"], timed["token_ids"])
 
     def test_required_prefix_checked_on_each_first_token_before_timing(self):
         self.args.required_prefix = 127872
