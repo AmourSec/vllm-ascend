@@ -27,6 +27,9 @@ class TestGlm52Benchmark(unittest.TestCase):
             shared = runpy.run_path(str(bench / "benchmark_shared_mtp.py"))
             capacity = shared["capacity"]
             self.assertEqual(capacity(16, 7)["device_blocks"], 13720)
+            self.assertEqual(capacity(16, 0, kv_gib=3)["device_blocks"], 4520)
+            with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                capacity(16, 0, kv_gib=2)
             with self.assertRaisesRegex(RuntimeError, "exceeds"):
                 capacity(16, 7, kv_gib=4.75)
             torch = Mock()
@@ -41,6 +44,21 @@ class TestGlm52Benchmark(unittest.TestCase):
             torch.npu.max_memory_reserved.return_value = 71 * gib
             shared["memory_check"](torch, "before_B16", 14, trim=True)
             torch.npu.empty_cache.assert_called_once()
+
+    def test_shared_prefetch_counts_device_consumption_separately_from_uploads(self):
+        bench = Path(__file__).resolve().parents[4] / "benchmarks/hisparse"
+        with patch.object(sys, "path", [str(bench), *sys.path]):
+            shared = runpy.run_path(str(bench / "benchmark_shared_mtp.py"))
+        llm = Mock()
+        llm.get_metrics.return_value = []
+        llm.collective_rpc.return_value = ({"layer": (2, 12, 0)},)
+        snapshot = shared["snapshot"]
+        self.assertEqual(snapshot(llm, True), {"layer/completed": 2, "layer/h2d_rows": 12, "layer/failed": 0})
+        with self.assertRaises(ValueError):
+            snapshot(llm, True, measure=True)
+        llm.collective_rpc.return_value = ({"layer": (2, 12, 0, 2, 8, 4)},)
+        measured = snapshot(llm, True, measure=True)
+        self.assertEqual((measured["layer/h2d_rows"], measured["layer/staged"], measured["layer/mte"]), (12, 8, 4))
 
     def test_mtp_cli_matches_ordered_hot_capacity_and_verification_graph(self):
         main = _SCRIPT["main"]

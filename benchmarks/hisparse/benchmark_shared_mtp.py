@@ -16,7 +16,6 @@ BATCHES = (4, 8, 16)
 PAGE = 128
 PROMPT = 125 * 1024
 CACHED = PROMPT - PAGE
-OUTPUT = 96
 CHUNK = 256
 KV_GIB = 10
 # A large shared pool can keep the entire prompt resident at B4 and B8.
@@ -53,11 +52,17 @@ def trace_input(model, source, line_number):
     )
 
 
+def output_length(mtp):
+    # Longer single-token decode sustains misses beyond the initial refill.
+    return 96 if mtp else 192
+
+
 def capacity(batch, mtp, kv_gib=KV_GIB):
     """11 target layers + draft, 4 padded device layers and 6 independently paged groups."""
     shared = CACHED // PAGE
-    private = (PROMPT + OUTPUT + mtp + PAGE) // PAGE - shared + 1  # Include a spare COW page.
-    per_group = 16384 // PAGE + 2 + CHUNK // PAGE  # Hot, active tail, in-flight prefill.
+    private = (PROMPT + output_length(mtp) + mtp + PAGE) // PAGE - shared + 1  # Include a spare COW page.
+    hot = 16384 if mtp else 4096
+    per_group = hot // PAGE + 2 + CHUNK // PAGE  # Hot, active tail, in-flight prefill.
     device = 1 + shared + batch * (private + 6 * per_group)
     host = 1 + shared + batch * private
     device_cap = int(kv_gib * GIB) // (4 * PAGE * 1152)
@@ -100,14 +105,23 @@ class TransferWorker:
                 continue
             binding = runtime.cache_ops.prefetch
             binding.storage.worker.drain()
-            for layer, stats in zip(runtime.index_group.followers, binding.stats(), strict=True):
-                counters[names[layer]] = stats
+            stats = binding.stats()
+            if binding.totals is not None:
+                stats = [s + c for s, c in zip(stats, binding.consumption(), strict=True)]
+            for layer, values in zip(runtime.index_group.followers, stats, strict=True):
+                counters[names[layer]] = values
         if not counters:
             raise RuntimeError("Missing CPU prefetch group")
         return counters
 
 
-def snapshot(llm, prefetch):
+class MeasuredTransferWorker(TransferWorker):
+    @staticmethod
+    def observe_hisparse_plan(*args):
+        """Enable the existing per-AIV consumption counters without copying the plan."""
+
+
+def snapshot(llm, prefetch, measure=False):
     result = {
         m.name: m.value
         for m in llm.get_metrics()
@@ -115,8 +129,11 @@ def snapshot(llm, prefetch):
     }
     if prefetch:
         (counts,) = llm.collective_rpc("transfer_counts")
+        fields = ("completed", "h2d_rows", "failed")
+        if measure:
+            fields += ("seen", "staged", "mte")
         for layer, values in counts.items():
-            for name, value in zip(("completed", "h2d_rows", "failed"), values, strict=True):
+            for name, value in zip(fields, values, strict=True):
                 result[f"{layer}/{name}"] = value
     return result
 
@@ -127,8 +144,11 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("results", type=Path)
     parser.add_argument("--line", type=int, default=20)
-    parser.add_argument("--mtp", type=int, choices=range(4, 8), required=True)
+    parser.add_argument("--mtp", type=int, choices=(0, 4, 5, 6, 7), required=True)
     parser.add_argument("--stage", choices=("native", "s1", "s2", "s3"), required=True)
+    parser.add_argument(
+        "--measure-consumption", action="store_true", help="Count staging and MTE rows in each s3 follower kernel"
+    )
     parser.add_argument(
         "--pressure-batch",
         type=int,
@@ -136,12 +156,16 @@ def main():
         help="Run only one small batch with a smaller fixed device pool to exercise H2D",
     )
     cli = parser.parse_args()
+    if cli.measure_consumption and cli.stage != "s3":
+        parser.error("--measure-consumption requires --stage s3")
+    if not cli.mtp and cli.pressure_batch:
+        parser.error("--mtp 0 already uses the 3 GiB pressure configuration for B4/B8/B16")
     config = json.loads((cli.model / "config.json").read_bytes())
     if (config["num_hidden_layers"], config["num_nextn_predict_layers"], config["index_topk"]) != (11, 1, 2048):
         raise ValueError("Capacity estimates require the 11-layer GLM-5.2 MTP checkpoint")
     ids, dataset = trace_input(cli.model, cli.source, cli.line)
     batches = (cli.pressure_batch,) if cli.pressure_batch else BATCHES
-    kv_gib = PRESSURE_GIB.get(cli.pressure_batch, KV_GIB)
+    kv_gib = PRESSURE_GIB.get(cli.pressure_batch, KV_GIB) if cli.mtp else 3
     paths = {b: cli.results / f"mtp{cli.mtp}_b{b}_{cli.stage}.json" for b in batches}
     for batch, path in paths.items():
         print("Capacity", batch, capacity(batch, cli.mtp, kv_gib), flush=True)
@@ -154,11 +178,11 @@ def main():
         eager=False,
         in_process=True,
         input_len=PROMPT,
-        output_len=OUTPUT,
+        output_len=output_length(cli.mtp),
         seed=42,
         mtp=cli.mtp,
-        warmup_steps=4,
-        repeats=2,
+        warmup_steps=4 if cli.mtp else 16,
+        repeats=2 if cli.mtp else 3,
         kv_cache_dtype="bfloat16",
         kv_cache_gib=kv_gib,
         host_pool_gib=HOST_GIB,
@@ -174,7 +198,8 @@ def main():
     options = engine_options(args)
     options["compilation_config"]["cudagraph_capture_sizes"] = [b * (cli.mtp + 1) for b in batches]
     if prefetch:
-        options["worker_extension_cls"] = "benchmark_shared_mtp.TransferWorker"
+        worker = MeasuredTransferWorker if cli.measure_consumption else TransferWorker
+        options["worker_extension_cls"] = f"benchmark_shared_mtp.{worker.__name__}"
 
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1"
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
@@ -202,13 +227,13 @@ def main():
         for batch, path in paths.items():
             memory.append(memory_check(torch, f"before_B{batch}", 14, trim=True))
             prompts = [TokensPrompt(prompt_token_ids=list(ids)) for _ in range(batch)]
-            sampling = SamplingParams(max_tokens=OUTPUT, **params)
-            before = snapshot(llm, prefetch)
+            sampling = SamplingParams(max_tokens=work["output_len"], **params)
+            before = snapshot(llm, prefetch, cli.measure_consumption)
             runs = []
             for rep in range(work["repeats"]):
                 runs.append(decode(llm.llm_engine, prompts, sampling, work["warmup_steps"], required_prefix=CACHED))
                 memory.append(memory_check(torch, f"B{batch}_{rep + 1}", 10))
-            after = snapshot(llm, prefetch)
+            after = snapshot(llm, prefetch, cli.measure_consumption)
             counters = {k: v - before.get(k, 0) for k, v in after.items()}
             if any(v < 0 for v in counters.values()):
                 raise RuntimeError(f"Counter regression: {counters}")
@@ -217,6 +242,7 @@ def main():
             report = dict(
                 ordered=ordered,
                 cpu_prefetch=prefetch,
+                measure_consumption=cli.measure_consumption,
                 workload=dict(work, batch=batch, prompt_sha256=digest(json.dumps([ids] * batch).encode())),
                 device=torch.npu.get_device_name(0),
                 capacity=capacity(batch, cli.mtp, kv_gib),
