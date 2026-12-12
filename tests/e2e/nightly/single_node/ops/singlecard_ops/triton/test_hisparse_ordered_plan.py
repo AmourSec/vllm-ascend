@@ -257,7 +257,10 @@ def test_ordered_plan_reorders_requests_reuses_hits_and_refills_invalidated_rows
                 assert expected["stats"][1] == 2
 
 
-@pytest.mark.parametrize("width,capacity", [(1, 4096), (2, 4096), (3, 8192), (4, 8192), (8, 16384)])
+@pytest.mark.parametrize(
+    "width,capacity",
+    [(1, 4096), (2, 4096), (3, 8192), (4, 8192), (5, 16384), (6, 16384), (7, 16384), (8, 16384)],
+)
 @pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("capture", [False, True])
 def test_current_kv_uses_causal_write_slots_across_partial_acceptance(width, capacity, slot_dtype, capture):

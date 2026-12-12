@@ -1,5 +1,7 @@
 # 在 Ascend 950DT 上复现 GLM-5.2 HiSparse
 
+MTP=4–7 的阶段对照、部分接受审计和宽验证图算子测试见 [MTP=4–7 补测](mtp4-7.md)。
+
 ## 第一阶段
 
 本次基于 vllm-ascend `5856681b9`，vLLM Core 使用

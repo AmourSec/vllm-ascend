@@ -19,6 +19,8 @@ For a separate untimed byte check on TP1, use --ordered --verify-copy --batch 4
 the KV budget if all pages remain resident. Add --cpu-prefetch to measure the
 fraction of each follower's miss rows actually consumed from staging. CPU
 completions can span decode steps and are reported separately.
+Add --audit-accepted-drafts N to the byte check to exercise acceptance of N
+drafts followed by a rejection using the synthetic rejection sampler.
 For a TP1 decode trace, add --in-process --profile-dir TRACE. Each repetition
 captures four full-batch steps after warmup. Summarize device overlap with
 python3 benchmarks/hisparse/summarize_prefetch_trace.py TRACE.
@@ -40,7 +42,10 @@ _PROFILE_STEPS = 4
 
 
 def engine_options(args):
-    hisparse = {"eager_host_mirror": True, "device_buffer_size": 4096 if args.mtp < 2 else 8192}
+    # SparseKvPlan's Hot capacity depends on verification width (target plus draft lanes).
+    width = args.mtp + 1
+    hot_rows = 4096 if width <= 2 else 8192 if width <= 4 else 16384
+    hisparse = {"eager_host_mirror": True, "device_buffer_size": hot_rows}
     additional = {"enable_cpu_binding": False}
     if args.ordered:
         additional["hisparse_ordered_plan"] = True
@@ -89,10 +94,16 @@ def engine_options(args):
             "quantization": "ascend",
             "enforce_eager": True,
         }
+        if hasattr(args, "audit_accepted_drafts"):
+            accepted = args.audit_accepted_drafts
+            options["speculative_config"].update(
+                rejection_sample_method="synthetic",
+                synthetic_acceptance_rates=[1.0] * accepted + [0.0] * (args.mtp - accepted),
+            )
     if not args.eager:
         options["compilation_config"] = {
             "cudagraph_mode": "FULL_DECODE_ONLY",
-            "cudagraph_capture_sizes": [args.batch * (args.mtp + 1)],
+            "cudagraph_capture_sizes": [args.batch * width],
         }
     return options
 
@@ -435,13 +446,15 @@ def _profile_window(model, name):
             model.stop_profile()
 
 
-def decode(engine, prompts, sampling, warmup_steps, verify=None, begin_verify=None, profile=None):
+def decode(
+    engine, prompts, sampling, warmup_steps, verify=None, begin_verify=None, profile=None, audit_emissions=False
+):
     """Measure synchronous engine calls only while all requests are decoding."""
     with ExitStack() as stack:
-        return _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack)
+        return _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack, audit_emissions)
 
 
-def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack):
+def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profile, stack, audit_emissions):
     ids = [f"bench-{i}" for i in range(len(prompts))]
     for rid, prompt in zip(ids, prompts):
         engine.add_request(rid, prompt, sampling)
@@ -450,6 +463,7 @@ def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profi
     first_output_steps = [None] * len(ids)
     step_index = 0
     samples = []
+    decode_emitted_tokens = []
     timed = verify is None and profile is None
     while engine.has_unfinished_requests():
         full_batch = not finished and all(tokens.values())
@@ -472,6 +486,8 @@ def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profi
             if output.finished:
                 finished.add(rid)
         step_index += 1
+        if audit_emissions and full_batch:
+            decode_emitted_tokens.append(emitted)
         if full_batch and not finished:
             if {output.request_id for output in outputs} != set(ids) or emitted < len(ids):
                 raise RuntimeError("Interrupted full-batch decode. Check for preemption or insufficient KV capacity.")
@@ -489,7 +505,10 @@ def _decode(engine, prompts, sampling, warmup_steps, verify, begin_verify, profi
     if len(finished) != len(ids) or any(len(row) != sampling.max_tokens for row in tokens.values()):
         raise RuntimeError("Generation ended without the requested number of output tokens")
     if verify is not None:
-        return _diagnostic_result(tokens, samples)
+        result = _diagnostic_result(tokens, samples)
+        if audit_emissions:
+            result["decode_emitted_tokens"] = decode_emitted_tokens
+        return result
     if profile is not None:
         if len(samples) != _PROFILE_STEPS:
             raise RuntimeError("Too few full-batch steps for the decode trace. Increase --output-len.")
@@ -513,6 +532,28 @@ def summarize(samples, batch):
     }
 
 
+def _check_audit_acceptance(args, runs, counters):
+    names = ("num_drafts", "num_draft_tokens", "num_verified_tokens", "num_accepted_tokens")
+    metrics = [counters.get(f"vllm:spec_decode_{name}") for name in names]
+    if any(not isinstance(n, (int, float)) or not math.isfinite(n) or n != int(n) for n in metrics):
+        raise ValueError(f"Missing or invalid speculative decoding counters: {dict(zip(names, metrics))}")
+    drafts, proposed, verified, accepted = metrics
+    prefix = args.audit_accepted_drafts
+    if not (0 < accepted < verified <= proposed <= drafts * args.mtp and accepted <= drafts * prefix):
+        raise ValueError(f"Unexpected speculative decoding counters: {dict(zip(names, metrics))}")
+    full_step = args.batch * (prefix + 1)
+    observed_accepted = 0
+    for run in runs:
+        emitted = run["decode_emitted_tokens"]
+        # Once the first request finishes, further calls can use a partial batch.
+        # The last full-batch call can be truncated by the output token limit.
+        if len(emitted) < 2 or any(n != full_step for n in emitted[:-1]) or not 0 < emitted[-1] <= full_step:
+            raise ValueError(f"Unexpected full-batch decode emissions for {prefix} accepted drafts: {emitted}")
+        observed_accepted += sum(max(0, n - args.batch) for n in emitted)
+    if accepted < observed_accepted:
+        raise ValueError(f"Reported {accepted} accepted drafts for at least {observed_accepted} emitted drafts")
+
+
 def run(args):
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -534,13 +575,21 @@ def run(args):
     prompts = [TokensPrompt(prompt_token_ids=row) for row in prompt_ids]
     excluded = ("command", "ordered", "cpu_prefetch", "output", "model", "prompts", "verify_copy", "profile_dir")
     workload = {k: v for k, v in vars(args).items() if k not in excluded}
+    options = engine_options(args)
+    audit_emissions = hasattr(args, "audit_accepted_drafts")
+    if audit_emissions:
+        spec = options["speculative_config"]
+        workload.update(
+            rejection_sample_method=spec["rejection_sample_method"],
+            synthetic_acceptance_rates=spec["synthetic_acceptance_rates"],
+        )
     workload["model"] = str(args.model.resolve())
     workload["prompt_sha256"] = hashlib.sha256(json.dumps(prompt_ids).encode()).hexdigest()
     if args.profile_dir:
         workload["profiled"] = True
         args.profile_dir.mkdir(parents=True, exist_ok=True)
     params = dict(temperature=0, ignore_eos=True, detokenize=False, output_kind=RequestOutputKind.CUMULATIVE)
-    model = LLM(**engine_options(args))
+    model = LLM(**options)
     try:
         # Prime all prefixes to avoid skew from sequential chunked prefill at long context.
         model.generate(prompts, SamplingParams(max_tokens=1, **params), use_tqdm=False)
@@ -562,6 +611,7 @@ def run(args):
                 verify=verify if args.verify_copy else None,
                 begin_verify=begin_verify if args.verify_copy and args.cpu_prefetch else None,
                 profile=partial(_profile_window, model, f"hisparse_decode_{i}") if args.profile_dir else None,
+                audit_emissions=audit_emissions,
             )
             for i in range(args.repeats)
         ]
@@ -574,6 +624,8 @@ def run(args):
     finally:
         model.llm_engine.engine_core.shutdown()
     if args.verify_copy:
+        if audit_emissions:
+            _check_audit_acceptance(args, runs, counters)
         fields = ["checked_bytes", "current_hits_by_lane", "target_d2h_bytes"]
         if args.cpu_prefetch:
             fields.append("cpu_prefetch")
@@ -641,11 +693,17 @@ def main():
     bench.add_argument("--ordered", action="store_true")
     bench.add_argument("--cpu-prefetch", action="store_true", help="Enable CPU prefetch for ordered IndexShare groups")
     bench.add_argument("--verify-copy", action="store_true", help="Untimed TP1 current KV and bidirectional byte audit")
+    bench.add_argument(
+        "--audit-accepted-drafts",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="Force a partial draft prefix in a copy audit",
+    )
     bench.add_argument("--profile-dir", type=Path, help="Capture four steady decode steps per run on TP1 in-process")
     bench.add_argument("--eager", action="store_true")
     bench.add_argument("--in-process", action="store_true", help="Start scheduling only after all requests arrive")
     bench.add_argument("--tp", type=int, choices=(1, 4), default=1)
-    bench.add_argument("--mtp", type=int, choices=range(4), default=0)
+    bench.add_argument("--mtp", type=int, choices=range(8), default=0, help="Number of speculative draft tokens")
     bench.add_argument("--batch", type=int, default=1)
     bench.add_argument("--input-len", type=int, default=16384)
     bench.add_argument("--output-len", type=int, default=64)
@@ -665,6 +723,10 @@ def main():
     check.add_argument("--max-tpot-ratio", type=float, help="Fail if ordered TPOT / baseline TPOT exceeds this value")
     args = parser.parse_args()
     if args.command == "run":
+        if hasattr(args, "audit_accepted_drafts") and (
+            not args.verify_copy or not 0 < args.audit_accepted_drafts < args.mtp
+        ):
+            bench.error("--audit-accepted-drafts requires --verify-copy and a value strictly between zero and --mtp")
         if args.profile_dir and (args.tp != 1 or not args.in_process or args.verify_copy):
             bench.error("--profile-dir requires TP1 and --in-process and is incompatible with --verify-copy")
         if args.cpu_prefetch and not args.ordered:
