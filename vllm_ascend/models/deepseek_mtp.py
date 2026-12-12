@@ -53,6 +53,22 @@ class AscendDeepSeekMTP(DeepSeekMTP):
         mtp_layer = self.model.layers[str(mtp_layer_idx)]
         self.lm_head = mtp_layer.shared_head.head
 
+    @property
+    def mtp_embedding_name(self) -> str:
+        return f"model.layers.{self.model.mtp_start_layer_idx}.embed_tokens.weight"
+
+    def _prefer_mtp_embedding(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterable[tuple[str, torch.Tensor]]:
+        # The upstream loader maps both names to model.embed_tokens. A later
+        # target shard must not overwrite GLM-5.2's dedicated MTP embedding.
+        dedicated = self.mtp_embedding_name
+        seen_dedicated = False
+        for name, weight in weights:
+            if name == dedicated:
+                seen_dedicated = True
+            elif seen_dedicated and name == "model.embed_tokens.weight":
+                continue
+            yield name, weight
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if self.quant_config is not None and (cache_scale_mapper := self.quant_config.get_cache_scale_mapper()):
             weights = cache_scale_mapper.apply(weights)
@@ -60,7 +76,9 @@ class AscendDeepSeekMTP(DeepSeekMTP):
         weights_mapper = WeightsMapper(
             orig_to_new_prefix={"rot.": f"model.layers.{self.config.num_hidden_layers}.rot."},
         )
-        loaded_weights = super().load_weights(weights_mapper.apply(weights))
+        loaded_weights = super().load_weights(self._prefer_mtp_embedding(weights_mapper.apply(weights)))
+        # The V2 proposer otherwise replaces even a distinct embedding with the target's.
+        self.has_own_embed_tokens = "model.embed_tokens.weight" in loaded_weights
         self._maybe_set_own_lm_head(loaded_weights)
         return loaded_weights
 

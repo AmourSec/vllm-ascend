@@ -402,7 +402,9 @@ def _prepare_rfork_model_state(model: Module, model_config: ModelConfig, load_co
     names = list(_get_checkpoint_weight_names(model, model_config, load_config))
     if model.quant_config is not None and (mapper := model.quant_config.get_cache_scale_mapper()):
         names = mapper.apply_list(names)
-    # The model's rot mapper cannot change head ownership, so only the cache mapper is needed here.
+    # The rot mapper does not affect embedding or head ownership. The receiver
+    # skips load_weights, including its rewrite of the MTP-specific embedding.
+    model.has_own_embed_tokens = model.mtp_embedding_name in names or "model.embed_tokens.weight" in names
     local_weight_names = {name for name, _ in model.named_parameters()}
     model._maybe_set_own_lm_head(set(names) & local_weight_names)
 

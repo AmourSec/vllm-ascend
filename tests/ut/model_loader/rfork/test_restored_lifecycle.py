@@ -70,6 +70,15 @@ def mtp_model(rfork_helpers, tensor_runtime, monkeypatch):
     return SimpleNamespace(model=model)
 
 
+@pytest.mark.parametrize("name", ["model.layers.3.embed_tokens.weight", "model.embed_tokens.weight", None])
+def test_mtp_embedding_ownership_after_restore(rfork_helpers, mtp_model, monkeypatch, name):
+    model = mtp_model.model
+    names = [name] if name else []
+    monkeypatch.setattr(rfork_helpers.loader, "_get_checkpoint_weight_names", lambda *args: names)
+    rfork_helpers.loader._prepare_rfork_model_state(model, SimpleNamespace(), SimpleNamespace())
+    assert model.has_own_embed_tokens is (name is not None)
+
+
 @pytest.mark.parametrize(
     "head_name, has_own_head",
     [
@@ -283,6 +292,7 @@ def test_model_state_preparation_precedes_registration_and_guards_fallback(
 
     class Model(Module):
         quant_config = None
+        mtp_embedding_name = "model.layers.3.embed_tokens.weight"
 
         def __init__(self):
             super().__init__()
