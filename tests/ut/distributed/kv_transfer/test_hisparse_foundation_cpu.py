@@ -1304,6 +1304,15 @@ class TestOrderedPrefetchDispatch(TestCase):
                         self.assertIsNone(buffer())
                         transport.assert_not_called()
 
+    def test_prefetch_packet_stride_aligns_every_follower_without_extra_rows(self):
+        from vllm_ascend.hisparse.cpu_prefetch import _packet_size
+
+        for width in (656, 1024, 1152):
+            for rows in (1, 3, 16384, 16385):
+                packet = _packet_size(rows, 1, width)
+                self.assertEqual(packet % 64, 0)
+                self.assertEqual((packet - 64) // width, min(rows, 16384))
+
     def test_deferred_device_buffers_back_both_owner_transports(self):
         from vllm_ascend.hisparse import cpu_prefetch
 

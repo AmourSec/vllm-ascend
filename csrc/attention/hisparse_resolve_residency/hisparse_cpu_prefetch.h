@@ -12,8 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <exception>
 #include <mutex>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -402,7 +402,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
             try {
                 for (size_t i = 0; i < helpers_.size(); ++i)
                     helpers_[i] = std::thread(&GatherPool::loop, this, i + 1);
-            } catch (const std::system_error&) {
+            } catch (const std::exception&) {
                 close();  // The polling thread can handle the entire packet.
             }
         }
