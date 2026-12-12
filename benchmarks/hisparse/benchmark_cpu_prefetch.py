@@ -3,8 +3,8 @@
 """Measure four-layer HiSparse index groups on one Ascend 950 with ACL graph replay.
 
 Run `python benchmarks/hisparse/benchmark_cpu_prefetch.py --device 0`.
-Each window starts with prepared miss descriptors and ends after four BF16
-projections. All modes refill the leader with MTE. The three followers use
+Each window starts with prepared miss descriptors and runs one or more BF16
+projections per layer. All modes refill the leader with MTE. The three followers use
 either MTE or the production CPU worker and HBM scatter. In CPU overlap mode
 each follower selects its KV source and starts refill alongside its projection.
 The compute stream joins the refill before proceeding to the next layer.
@@ -35,7 +35,7 @@ _LAYERS = 4
 
 
 @contextmanager
-def _window(cpu, overlap, mapping, hosts, hot, plan, activations, weights):
+def _window(cpu, overlap, mapping, hosts, hot, plan, activations, weights, projections=1):
     source = plan[0]
     prefetch = None
     if cpu:
@@ -69,7 +69,9 @@ def _window(cpu, overlap, mapping, hosts, hot, plan, activations, weights):
                     compute.wait_event(ready[i])
                 else:
                     prefetch.stage(i - 1)
-            torch.mm(activations[i], weights[i], out=activations[i + 1])
+            # Vary time available for prefetch while keeping the same reference output.
+            for _ in range(projections):
+                torch.mm(activations[i], weights[i], out=activations[i + 1])
             if prefetch is not None and overlap and i > 0:
                 prefetch.wait(i - 1)
 
@@ -159,12 +161,13 @@ def _sweep(args, batch, arena, weights):
     reference = [v.cpu() for v in reference[1:]]
 
     with ExitStack() as stack:
+        mapping = arena._hisparse_registration
         modes = {}
         for cpu in (False, True):
             for overlap in (False, True):
                 name = ("cpu" if cpu else "mte") + ("_overlap" if overlap else "_serial")
                 modes[name] = stack.enter_context(
-                    _window(cpu, overlap, arena._hisparse_registration, hosts, hot, plan, activations, weights)
+                    _window(cpu, overlap, mapping, hosts, hot, plan, activations, weights, args.projections)
                 )
         for case, misses in enumerate(args.misses):
             counts.fill_(misses)
@@ -230,6 +233,7 @@ def _sweep(args, batch, arena, weights):
                         "kv_bytes_per_window": _LAYERS * batch * misses * args.row_bytes,
                         "row_bytes": args.row_bytes,
                         "bf16_gemm_mkn_per_layer": [batch, args.hidden_size, args.hidden_size],
+                        "projections_per_layer": args.projections,
                         "rounds": args.rounds,
                         "windows_per_round": args.iterations,
                         "device": torch.npu.get_device_name(args.device),
@@ -248,12 +252,13 @@ def main():
     parser.add_argument("--misses", type=int, nargs="+", default=[0, 32, 256, 1024])
     parser.add_argument("--row-bytes", type=int, choices=[656, 1024, 1152], default=656)
     parser.add_argument("--hidden-size", type=int, default=2048)
+    parser.add_argument("--projections", type=int, default=1, help="Repeat the same BF16 projection per layer")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
-    if min(*args.batch, args.hidden_size, args.iterations, args.rounds) < 1 or args.warmup < 0:
-        parser.error("Batch, hidden size, iterations and rounds must be positive. Warmup must be nonnegative.")
+    if min(*args.batch, args.hidden_size, args.projections, args.iterations, args.rounds) < 1 or args.warmup < 0:
+        parser.error("Use positive batch, hidden size, projections, iterations and rounds, and nonnegative warmup.")
     if min(args.misses) < 0 or max(args.misses) > _TOPK:
         parser.error(f"Misses per request must be in [0, {_TOPK}].")
     torch.set_num_threads(1)
