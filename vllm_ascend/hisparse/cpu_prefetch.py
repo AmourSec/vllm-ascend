@@ -141,6 +141,7 @@ class CpuPrefetch:
         self.jobs = {}
         self.ticket_ids = {}
         self.pending = None
+        self.attention_rows: tuple[torch.Tensor, torch.Tensor] | None = None
         self.single_row = False
 
     def bind(self, layer, mapping, host, hot):
@@ -176,6 +177,7 @@ class CpuPrefetch:
         rows = counts.numel()
         self._jobs_for(rows)
         self.pending = source, destination, counts
+        self.attention_rows = None
         self.single_row = rows == 1 and self.storage.native_control is not None
         self.staged = [False] * _FOLLOWERS
         return self.ticket_ids[rows]

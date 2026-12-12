@@ -1130,6 +1130,57 @@ def test_ordered_leader_passes_live_writer_slots_and_clears_them_for_mixed_batch
 
 
 class TestOrderedPrefetchDispatch(TestCase):
+    def test_attention_pack_joins_before_reuse_or_fallback(self):
+        from contextlib import nullcontext
+
+        impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+        impl.index_group_index = 1
+        impl.pcp_enabled = impl.enable_sparse_sfa_c8 = False
+        impl.topk, impl.kv_lora_rank, impl.qk_rope_head_dim = 2048, 512, 64
+        ids = torch.arange(4096, dtype=torch.int32).view(2, 2048)
+        ordered = ids.clone()
+        cache, latent, rope = [torch.empty((2, 4), dtype=torch.bfloat16) for _ in range(3)]
+        impl.index_group = NS(physical_kv_cache=lambda i: cache)
+        impl._workspace = lambda dtype: (latent, rope)
+        events = Mock()
+        storage = NS(native_control=object(), stream=events.side)
+        pf = NS(active=True, storage=storage, staged=[True] * 3, attention_rows=(ids, ordered))
+        impl.hisparse_cache = NS(runtime=NS(cache_ops=NS(prefetch=pf, follower=0)))
+        metadata = NS(num_prefills=0, num_decode_tokens=2, num_actual_tokens=2)
+        npu = NS(current_stream=lambda: events.main, stream=lambda _: nullcontext())
+        with (
+            patch.object(torch, "npu", npu, create=True),
+            patch.object(hisparse_ops, "pack_attention_rows", side_effect=lambda *args: events.pack()),
+        ):
+            for changed in (None, ids.clone(), ids.as_strided(ids.shape, (1, 2)), ids[:1]):
+                events.reset_mock()
+                impl._prefetch_attention(metadata, torch.bfloat16)
+                pending = impl._join_attention_pack()
+                self.assertEqual(
+                    events.mock_calls,
+                    [call.side.wait_stream(events.main), call.pack(), call.main.wait_stream(events.side)],
+                )
+                self.assertIsNone(impl._join_attention_pack())
+                current = ids if changed is None else changed
+                self.assertEqual(pending.matches(current, cache, latent, rope), changed is None)
+                self.assertFalse(pending.matches(ids, cache.clone(), latent, rope))
+                self.assertFalse(pending.matches(ids, cache, latent, rope.clone()))
+            events.reset_mock()
+            for owner, field, value in (
+                (metadata, "num_prefills", 1),
+                (metadata, "num_actual_tokens", 0),
+                (metadata, "num_decode_tokens", 1),
+                (storage, "native_control", None),
+                (pf, "active", False),
+                (pf, "attention_rows", None),
+                (pf, "staged", [False] * 3),
+                (impl, "pcp_enabled", True),
+            ):
+                with patch.object(owner, field, value):
+                    impl._prefetch_attention(metadata, torch.bfloat16)
+            impl._prefetch_attention(metadata, torch.float16)
+            self.assertEqual(events.mock_calls, [])
+
     def test_attention_pack_limits_tiling_to_supported_decode_shapes(self):
         for rows, topk, dtype, a5, tiled in (
             (32, 2048, torch.bfloat16, True, True),

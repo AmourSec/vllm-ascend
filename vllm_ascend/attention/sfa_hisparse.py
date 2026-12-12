@@ -39,6 +39,34 @@ from vllm_ascend.ops.triton.hisparse_sparse_copy import register_sparse_copy_war
 _ATTENTION_CHUNK_ROWS = 32
 
 
+@dataclass
+class _PendingPack:
+    stream: "torch.npu.Stream"
+    indices: torch.Tensor
+    cache: torch.Tensor
+    latent: torch.Tensor
+    rope: torch.Tensor
+
+    def matches(self, indices, cache, latent, rope):
+        # Compare views without dispatching a device operator during capture.
+        return all(
+            original is view
+            or (
+                original.device == view.device
+                and original.dtype == view.dtype
+                and original.data_ptr() == view.data_ptr()
+                and original.shape == view.shape
+                and original.stride() == view.stride()
+            )
+            for original, view in (
+                (self.indices, indices),
+                (self.cache, cache),
+                (self.latent, latent),
+                (self.rope, rope),
+            )
+        )
+
+
 def finish_hisparse_kv_update(cache, metadata) -> None:
     """Publish real writes; capture forwards have no connector step to mirror.
 
@@ -219,6 +247,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
     _ordered_qli: bool = False
     _observe_plan = None
+    _pending_pack: _PendingPack | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -460,13 +489,66 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # graph capture, including dummy forwards without attention metadata.
             self._kv_workspace(hidden_states.dtype)
         self.index_group.prepare_for_batch(self.index_group_index, attn_metadata)
+        ops = getattr(getattr(self.hisparse_cache, "runtime", None), "cache_ops", None)
+        prefetch = getattr(ops, "prefetch", None)
         if self.index_group_index == 0:
             prepare_pcp_query_states(self.hisparse_cache, attn_metadata)
+            # A prefill or an empty batch can bypass the leader's decode plan.
+            if prefetch is not None:
+                prefetch.active = False
+                prefetch.attention_rows = None
         elif attn_metadata is not None and not attn_metadata.num_prefills and attn_metadata.num_decode_tokens:
-            ops = getattr(getattr(self.hisparse_cache, "runtime", None), "cache_ops", None)
-            if getattr(ops, "prefetch", None) is not None and ops.prefetch.active and ops.follower is not None:
-                ops.prefetch.stage(ops.follower)
-        return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+            if prefetch is not None and prefetch.active and ops.follower is not None:
+                prefetch.stage(ops.follower)
+        try:
+            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+        finally:
+            # Drain a submitted pack even if this forward skipped attention.
+            if self._pending_pack is not None:
+                self._join_attention_pack()
+
+    def _prefetch_attention(self, metadata, dtype):
+        if (
+            not self.index_group_index
+            or self.pcp_enabled
+            or dtype != torch.bfloat16
+            or metadata.num_prefills
+            or not metadata.num_actual_tokens
+        ):
+            return
+        ops = self.hisparse_cache.runtime.cache_ops
+        pf = getattr(ops, "prefetch", None)
+        if (
+            pf is None
+            or not pf.active
+            or pf.storage.native_control is None
+            or pf.attention_rows is None
+            or ops.follower is None
+            or not pf.staged[ops.follower]
+        ):
+            return
+        indices, ordered = pf.attention_rows
+        count = ordered.shape[0]
+        if metadata.num_decode_tokens != count:
+            return
+        cache = self.index_group.physical_kv_cache(self.index_group_index)
+        latent, rope, *_ = self._workspace(dtype)
+        stream = pf.storage.stream
+        # The same stream has already enqueued this layer's historical refill.
+        # Join the current KV write and the previous reader of the shared SFA
+        # workspace before packing in parallel with the query projection.
+        stream.wait_stream(torch.npu.current_stream())
+        pack = _PendingPack(stream, indices, cache, latent[:count], rope[:count])
+        self._pending_pack = pack
+        with torch.npu.stream(stream):
+            cache_ops.pack_attention_rows(cache, ordered, pack.latent, pack.rope, self.kv_lora_rank)
+
+    def _join_attention_pack(self):
+        pack = self._pending_pack
+        if pack is not None:
+            torch.npu.current_stream().wait_stream(pack.stream)
+            self._pending_pack = None
+        return pack
 
     def exec_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata, *, defer_wait=False):
         if not self.pcp_enabled or not needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded):
@@ -537,6 +619,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # rows are deferred until the next step, and FULL graphs are mirrored
         # by finish_forward after replay.
         finish_hisparse_kv_update(cache, attn_metadata)
+        self._prefetch_attention(attn_metadata, values.dtype)
         return rope, latent
 
     def _store_packed_kv_cache(self, k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata) -> None:
@@ -616,6 +699,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         *,
         indices_are_mapped=False,
         lengths=None,
+        prefetch=None,
     ):
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
@@ -645,7 +729,22 @@ class AscendHiSparseImpl(AscendSFAImpl):
             valid = physical >= 0
             valid_lengths = valid.sum(dim=-1, dtype=torch.int32)
             selected_latent, selected_rope = latent[:count], rope[:count]
-            pack_attention_rows(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
+            if (
+                prefetch is not None
+                and self._ordered_qli
+                and prefetch.storage.native_control is not None
+                and not self.pcp_enabled
+                and query.dtype == torch.bfloat16
+                and 1 < query.shape[0] <= _ATTENTION_CHUNK_ROWS
+                and (self.topk, self.kv_lora_rank, self.qk_rope_head_dim) == (2048, 512, 64)
+            ):
+                # Core publishes one immutable index matrix per ordered group.
+                # Retain the sorted tensor until all three readers have joined.
+                prefetch.attention_rows = physical_topk, physical
+            # Always rejoin before a fallback writes the same shared workspace.
+            pending = self._join_attention_pack()
+            if pending is None or not pending.matches(physical_topk, packed_cache, selected_latent, selected_rope):
+                pack_attention_rows(packed_cache, physical, selected_latent, selected_rope, self.kv_lora_rank)
             selected_indices = torch.where(valid[:, None, :], indices, -1)
             result = torch.ops._C_ascend.npu_sparse_flash_attention(
                 query=query[start:end],
@@ -811,8 +910,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 num_valid_rows=metadata.query_start_loc[-1:],
             )
             ops = cache.runtime.cache_ops
-            if getattr(ops, "prefetch", None) is not None and ops.prefetch.active and ops.follower is not None:
-                ops.prefetch.wait(ops.follower)
+            prefetch = getattr(ops, "prefetch", None)
+            if prefetch is not None and (not prefetch.active or metadata.num_prefills):
+                prefetch = None
+            if prefetch is not None and ops.follower is not None:
+                prefetch.wait(ops.follower)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
@@ -825,6 +927,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     physical,
                     indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
                     lengths=lengths,
+                    prefetch=prefetch,
                 )
             )
         if metadata.num_prefills:
