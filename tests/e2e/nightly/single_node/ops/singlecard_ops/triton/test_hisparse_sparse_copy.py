@@ -554,3 +554,64 @@ def test_two_prefetch_bindings_reuse_one_packet_across_single_and_multirow_repla
             graph.reset()
         mapping.close()
         storage.native_control.close()
+
+
+@pytest.mark.parametrize("width", [656, 1152])
+def test_grouped_prefetch_reuses_packet_after_empty_and_rejected_transfers(width):
+    """Read the actual packet, even when fast graph replay would choose the Host fallback."""
+    from importlib import import_module
+
+    from vllm_ascend.hisparse.cpu_prefetch import PrefetchStorage
+    from vllm_ascend.ops.triton.hisparse_plan import reserve_prefetch_mapped
+    from vllm_ascend.utils import bootstrap_custom_op_env
+
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+    rows, topk, host_rows = 9, 2048, 4096
+    source = torch.empty((rows, topk), dtype=torch.int32, device="npu")
+    counts = torch.empty(rows, dtype=torch.int32, device="npu")
+    storage = PrefetchStorage(source.device, rows, topk, width)
+    if storage.native_control is None:
+        storage.worker.close()
+        pytest.skip("Requires native mapped Host descriptors.")
+    try:
+        rng = torch.Generator().manual_seed(43)
+        hosts = torch.randint(256, (3, host_rows, width), dtype=torch.uint8, generator=rng)
+        packet = storage.staging[0]
+        jobs = [
+            torch.classes._C_ascend.HiSparseCpuPrefetch(
+                host, storage.source, storage.counts, storage.packed, packet, True
+            )
+            for host in hosts
+        ]
+        ticket = storage.worker.add_grouped(*jobs)
+        moved = failures = 0
+        # Cross the capacity boundary by one row. Change every live source on
+        # reuse, including the final successful packet after a bad last index.
+        cases = [(1, False), (16384, False), (16385, False), (0, False), (2049, False), (2049, True), (16384, False)]
+        for step, (size, invalid) in enumerate(cases, start=1):
+            ids = torch.randint(host_rows, (rows, topk), dtype=torch.int32, generator=rng)
+            lengths = torch.full((rows,), size // rows, dtype=torch.int32)
+            lengths[: size % rows] += 1
+            if invalid:
+                ids[-1, lengths[-1] - 1] = host_rows
+            source.copy_(ids)
+            counts.copy_(lengths)
+            reserve_prefetch_mapped(source, counts, storage.staging, storage.control, *storage.mapped_dvas, ticket)
+            torch.npu.synchronize()
+            storage.worker.drain()
+            assert storage.mailbox.item() == (step << 32) | ticket
+            rejected = size > 16384 or invalid
+            assert packet[32:40].view(torch.int64).item() == (2 if rejected else 1)
+            if rejected:
+                failures += 1
+            elif size:
+                moved += size
+                live = ids[torch.arange(topk) < lengths[:, None]].long()
+                expected = hosts[:, live].transpose(0, 1)
+                actual = packet[64:].view(-1, 3, width)[:size].cpu()
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert [tuple(job.stats()) for job in jobs] == [(step, moved, failures)] * 3
+    finally:
+        torch.npu.synchronize()
+        storage.native_control.close()
