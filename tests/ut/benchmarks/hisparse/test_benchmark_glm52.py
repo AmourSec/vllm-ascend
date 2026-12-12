@@ -20,6 +20,100 @@ summarize = _SCRIPT["summarize"]
 
 
 class TestGlm52Benchmark(unittest.TestCase):
+    def test_mtp_cli_matches_ordered_hot_capacity_and_verification_graph(self):
+        main = _SCRIPT["main"]
+        argv = ["bench", "run", "model", "out.json", "--ordered", "--verify-copy", "--batch", "2", "--mtp"]
+        run = Mock()
+        with patch.dict(main.__globals__, run=run):
+            for mtp, capacity in enumerate((4096, 4096, 8192, 8192, 16384, 16384, 16384, 16384)):
+                with self.subTest(mtp=mtp), patch("sys.argv", [*argv, str(mtp)]):
+                    main()
+                    args = run.call_args.args[0]
+                    options = _SCRIPT["engine_options"](args)
+                    self.assertNotIn("audit_accepted_drafts", vars(args))
+                    self.assertNotIn("synthetic_acceptance_rates", options.get("speculative_config", {}))
+                    self.assertEqual(options["attention_config"]["hisparse_config"]["device_buffer_size"], capacity)
+                    self.assertEqual(options["compilation_config"]["cudagraph_capture_sizes"], [2 * (mtp + 1)])
+                    self.assertEqual(options.get("speculative_config", {}).get("num_speculative_tokens", 0), mtp)
+            with (
+                patch("sys.argv", [*argv, "8"]),
+                patch("sys.stderr", new_callable=io.StringIO),
+                self.assertRaises(SystemExit),
+            ):
+                main()
+
+    def test_synthetic_acceptance_requires_a_partial_prefix_and_copy_audit(self):
+        main = _SCRIPT["main"]
+        argv = ["b", "run", "model", "out.json", "--ordered", "--audit-accepted-drafts"]
+        for prefix, mtp, extra in (
+            (3, 4, []),
+            (1, 0, ["--verify-copy"]),
+            (0, 4, ["--verify-copy"]),
+            (4, 4, ["--verify-copy"]),
+            (5, 4, ["--verify-copy"]),
+        ):
+            with (
+                self.subTest(prefix=prefix, mtp=mtp, extra=extra),
+                patch("sys.argv", [*argv, str(prefix), "--mtp", str(mtp), *extra]),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                self.assertRaises(SystemExit),
+            ):
+                main()
+            self.assertIn("--audit-accepted-drafts requires", stderr.getvalue())
+
+    def test_synthetic_audit_records_actual_steps_counters_and_terminal_truncation(self):
+        main = _SCRIPT["main"]
+        vllm = Mock()
+        vllm.SamplingParams.side_effect = lambda **kwargs: SimpleNamespace(**kwargs)
+        model = vllm.LLM.return_value
+        checked = {str(layer): 1152 for layer in range(4)}
+        groups = {"0": {"checked_bytes": checked, "current_hits_by_lane": [1] * 5}}
+        model.collective_rpc.return_value = [{"groups": groups, "target_d2h_bytes": checked}]
+        engine = model.llm_engine
+        engine.has_unfinished_requests.side_effect = [True] * 4 + [False]
+        engine.step.side_effect = [
+            [SimpleNamespace(request_id="bench-0", outputs=[SimpleNamespace(token_ids=[1] * n)], finished=n == 11)]
+            for n in (1, 5, 9, 11)
+        ]
+        values = {"num_drafts": 3, "num_draft_tokens": 12, "num_verified_tokens": 12, "num_accepted_tokens": 9}
+        model.get_metrics.return_value = [
+            SimpleNamespace(name=f"vllm:spec_decode_{name}", value=n) for name, n in values.items()
+        ]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.json"
+            argv = ["b", "run", "model", str(path), "--ordered", "--verify-copy", "--mtp", "4"]
+            argv += ["--audit-accepted-drafts", "3", "--output-len", "11", "--input-len", "1"]
+            with (
+                patch("sys.argv", argv),
+                patch.dict("sys.modules", {"vllm": vllm, "vllm.sampling_params": Mock()}),
+                patch.dict("os.environ"),
+                patch.object(_SCRIPT["time"], "perf_counter_ns", side_effect=AssertionError("timed audit")),
+                patch("builtins.print"),
+            ):
+                main()
+            report = json.loads(path.read_text())
+        spec = vllm.LLM.call_args.kwargs["speculative_config"]
+        for config in (spec, report["workload"]):
+            self.assertEqual(config["rejection_sample_method"], "synthetic")
+            self.assertEqual(config["synthetic_acceptance_rates"], [1, 1, 1, 0])
+        self.assertEqual(report["workload"]["audit_accepted_drafts"], 3)
+        self.assertEqual(report["runs"][0]["decode_emitted_tokens"], [4, 4, 2])
+        self.assertNotIn("tpot_ms", report["summary"])
+        validate = _SCRIPT["_check_audit_acceptance"]
+        args = SimpleNamespace(mtp=4, audit_accepted_drafts=3, batch=1)
+        for key, wrong in (
+            ("num_drafts", 2),
+            ("num_draft_tokens", 11),
+            ("num_verified_tokens", None),
+            ("num_accepted_tokens", 0),
+            ("num_accepted_tokens", 6),
+            ("num_accepted_tokens", 10),
+        ):
+            with self.subTest(key=key, wrong=wrong), self.assertRaises(ValueError):
+                validate(args, report["runs"], {**report["counters"], f"vllm:spec_decode_{key}": wrong})
+        with self.assertRaisesRegex(ValueError, "decode emissions"):
+            validate(args, [{"decode_emitted_tokens": [1, 4, 2]}], report["counters"])
+
     def test_profile_captures_four_full_steps_after_warmup_and_stops_on_error(self):
         for fail in (False, True):
             with self.subTest(fail=fail):
