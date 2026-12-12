@@ -1227,16 +1227,17 @@ class TestOrderedPrefetchDispatch(TestCase):
     def test_job_registration_retries_without_caching_an_unregistered_shape(self):
         from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch
 
-        for mapped in (True, False):
-            with self.subTest(mapped=mapped):
+        for mapped, layerwise in ((True, False), (True, True), (False, False)):
+            with self.subTest(mapped=mapped, layerwise=layerwise):
                 worker = Mock()
-                register = worker.add_grouped if mapped else worker.add
+                register = worker.add_grouped if mapped and not layerwise else worker.add
                 register.side_effect = [RuntimeError("registration failed"), 17]
                 storage = NS(
                     native_control=object() if mapped else None,
+                    layerwise=layerwise,
                     source=torch.empty(2, 8, dtype=torch.int32),
                     counts=torch.empty(2, dtype=torch.int32),
-                    packed=object(),
+                    packed=torch.empty(3 * 128, dtype=torch.uint8),
                     staging=[object()] * 3,
                     worker=worker,
                 )
@@ -1253,6 +1254,10 @@ class TestOrderedPrefetchDispatch(TestCase):
                     self.assertEqual(binding.ticket_ids, {2: 17})
                     self.assertEqual(tuple(binding.jobs[2]), register.call_args.args)
                     self.assertEqual((factory.call_count, register.call_count), (6, 2))
+                    calls = factory.call_args_list[-3:]
+                    self.assertTrue(all(c.args[-1] is mapped for c in calls))
+                    offsets = [c.args[3].data_ptr() - storage.packed.data_ptr() for c in calls]
+                    self.assertEqual(offsets, [0, 128, 256] if layerwise else [0, 0, 0])
 
     def test_profile_defers_transport_until_the_source_mapping_is_known(self):
         from vllm_ascend.hisparse import backend
@@ -1279,7 +1284,7 @@ class TestOrderedPrefetchDispatch(TestCase):
                     patch.object(PrefetchStorage, "__init__", return_value=None) as transport,
                 ):
                     backend.prepare_hisparse_workspaces(context, defer_prefetch=True)
-                    key = ("ascend_hisparse_cpu_prefetch", "cpu", 2, 8, 656)
+                    key = ("ascend_hisparse_cpu_prefetch", "cpu", 2, 8, 656, False)
                     owner = resources[key]
                     buffer = ref(owner.budget.packets)
                     backend.prepare_hisparse_workspaces(context, defer_prefetch=True)
@@ -1295,6 +1300,9 @@ class TestOrderedPrefetchDispatch(TestCase):
                         self.assertIs(again, owner.storage)
                         transport.assert_called_once()
                         self.assertIs(transport.call_args.kwargs["budget"].packets, buffer())
+                        group._ascend_cpu_prefetch_layerwise = True
+                        self.assertIsNot(PrefetchStorage.for_group(leader), again)
+                        self.assertIs(transport.call_args.kwargs["layerwise"], True)
                     else:
                         self.assertIsNone(again)
                         self.assertIsNone(buffer())
@@ -1328,22 +1336,35 @@ class TestOrderedPrefetchDispatch(TestCase):
             patch.object(torch, "empty", side_effect=cpu_empty),
             patch.object(torch, "zeros", side_effect=cpu_zeros),
             patch.object(
-                cpu_prefetch, "NativePrefetchControl", side_effect=[native, cpu_prefetch.NativeHostMappingUnavailable()]
+                cpu_prefetch,
+                "NativePrefetchControl",
+                side_effect=[
+                    native,
+                    native,
+                    cpu_prefetch.NativeHostMappingUnavailable,
+                    cpu_prefetch.NativeHostMappingUnavailable,
+                ],
             ),
         ):
-            for mapped in (True, False):
-                storage = cpu_prefetch.PrefetchStorage("cpu", rows, topk, width, budget=budget)
+            for mapped, layerwise in ((True, False), (True, True), (False, False)):
+                storage = cpu_prefetch.PrefetchStorage("cpu", rows, topk, width, budget=budget, layerwise=layerwise)
                 self.assertIs(storage.control, budget.control)
                 self.assertEqual(storage.control.tolist(), [0, 0, 0])
                 offsets = [packet.data_ptr() - budget.packets.data_ptr() for packet in storage.staging]
-                self.assertEqual(offsets, [0, 0, 0] if mapped else [0, packet_bytes, 2 * packet_bytes])
+                grouped = mapped and not layerwise
+                self.assertEqual(offsets, [0, 0, 0] if grouped else [0, packet_bytes, 2 * packet_bytes])
                 if mapped:
-                    self.assertEqual(storage.staging[0].numel(), 64 + 3 * rows * topk * width)
+                    self.assertIs(storage.native_control, native)
+                    expected_size = 64 + 3 * rows * topk * width if grouped else packet_bytes
+                    self.assertEqual(storage.staging[0].numel(), expected_size)
+                    self.assertEqual(storage.packed.numel(), storage.staging[0].numel() * (3 if layerwise else 1))
                     self.assertIsNone(storage.saved_source)
                 else:
                     self.assertTrue(all(packet.numel() == packet_bytes for packet in storage.staging))
                     self.assertIs(storage.saved_source, budget.source)
                     self.assertIs(storage.saved_counts, budget.counts)
+            with self.assertRaises(cpu_prefetch.NativeHostMappingUnavailable):
+                cpu_prefetch.PrefetchStorage("cpu", rows, topk, width, layerwise=True)
 
     def test_ordered_mapped_plan_signals_once_from_the_leader_copy(self):
         from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch

@@ -36,7 +36,8 @@ class _PrefetchGeometry:
 class PrefetchStorage:
     """One transfer stream and polling thread shared by equal-sized index groups."""
 
-    def __init__(self, device, rows, topk, row_bytes, *, budget: _DeviceBuffers | None = None):
+    def __init__(self, device, rows, topk, row_bytes, *, budget: _DeviceBuffers | None = None, layerwise: bool = False):
+        self.layerwise = layerwise
         payload_bytes = min(rows * topk, _MAX_PACKED_ROWS) * row_bytes
         self.stream = torch.npu.Stream(device=device)
         self.control = budget.control.zero_() if budget else torch.zeros(3, dtype=torch.int64, device=device)
@@ -47,8 +48,20 @@ class PrefetchStorage:
         try:
             self.native_control = NativePrefetchControl(source_offset + rows * topk * 4)
         except NativeHostMappingUnavailable:
+            if layerwise:
+                # Keep the same mapped producer when comparing transfer policies.
+                raise
             self.native_control = None
-        if self.native_control is not None:
+        if layerwise:
+            # Per-layer headers let each follower consume its own completed
+            # transfer. Both policies reserve the same total KV payload.
+            packet_bytes = _HEADER + payload_bytes
+            size = _FOLLOWERS * packet_bytes
+            packets = budget.packets if budget else torch.empty(size, dtype=torch.uint8, device=device)
+            self.staging = list(packets.split(packet_bytes))
+            for packet in self.staging:
+                packet[:_HEADER].zero_()
+        elif self.native_control is not None:
             size = _HEADER + _FOLLOWERS * payload_bytes
             shared = budget.packets[:size] if budget else torch.empty(size, dtype=torch.uint8, device=device)
             shared[:_HEADER].zero_()
@@ -97,8 +110,9 @@ class PrefetchStorage:
         topk = group.shared_topk.device_topk_rows.size(1)
         row_bytes = runtime.row_width * runtime.kv_dtype.itemsize
         geometry = (runtime.device, runtime.max_swap_rows, topk, row_bytes)
+        layerwise = getattr(group, "_ascend_cpu_prefetch_layerwise", False)
         owner = current_workspace_manager().get_persistent_resource(
-            ("ascend_hisparse_cpu_prefetch", *geometry), _PrefetchGeometry
+            ("ascend_hisparse_cpu_prefetch", *geometry, layerwise), _PrefetchGeometry
         )
         if cpu_accessible is None:
             # Before Core chooses the final Source layout, a potential TP
@@ -118,7 +132,7 @@ class PrefetchStorage:
             owner.budget = None
             return None
         if owner.storage is None:
-            owner.storage = cls(*geometry, budget=owner.budget)
+            owner.storage = cls(*geometry, budget=owner.budget, layerwise=layerwise)
             owner.budget = None
         return owner.storage
 
@@ -151,18 +165,19 @@ class CpuPrefetch:
         # stable callback payload, with no reference to a temporary view.
         if rows not in self.jobs:
             storage = self.storage
+            packed = storage.packed.chunk(_FOLLOWERS) if storage.layerwise else [storage.packed] * _FOLLOWERS
             jobs = [
                 torch.classes._C_ascend.HiSparseCpuPrefetch(
                     host.view(torch.uint8),
                     storage.source[:rows],
                     storage.counts[:rows],
-                    storage.packed,
+                    buffer,
                     packet,
                     storage.native_control is not None,
                 )
-                for (_, host, _), packet in zip(self.layers, storage.staging)
+                for (_, host, _), packet, buffer in zip(self.layers, storage.staging, packed, strict=True)
             ]
-            if storage.native_control is not None:
+            if storage.native_control is not None and not storage.layerwise:
                 ticket = storage.worker.add_grouped(*jobs)
             else:
                 ticket = storage.worker.add(*jobs)
@@ -220,7 +235,7 @@ class CpuPrefetch:
             destination,
             counts,
             totals=self.totals[layer] if self.totals is not None else None,
-            packet_layer=layer if storage.native_control is not None else None,
+            packet_layer=layer if storage.native_control is not None and not storage.layerwise else None,
         )
 
     def stage(self, layer):

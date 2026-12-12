@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <memory>
+#include <time.h>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -61,6 +63,23 @@ class CpuPrefetch final : public torch::CustomClassHolder {
     WriteBatch writer_;
     const bool cpu_mapped_;
     std::atomic<int64_t> calls_{0}, rows_{0}, fallbacks_{0};
+
+    // A mapped job has a single writer. Once enabled the buffer is never
+    // resized or reused. Readers acquire a completed, immutable prefix.
+    static constexpr size_t TRACE_LIMIT = 4096;
+    using TraceRecord = std::array<int64_t, 6>;
+    std::once_flag trace_once_;
+    std::unique_ptr<TraceRecord[]> trace_records_;
+    std::atomic<bool> trace_enabled_{false};
+    std::atomic<size_t> trace_size_{0};
+
+    void append_trace(const TraceRecord& row) noexcept
+    {
+        const auto index = trace_size_.load(std::memory_order_relaxed);
+        if (index == TRACE_LIMIT) return;
+        trace_records_[index] = row;
+        trace_size_.store(index + 1, std::memory_order_release);
+    }
 
     // No Python, framework calls, stream waits or allocation inside the
     // replayed host function. Only the live compact prefixes are gathered.
@@ -135,6 +154,7 @@ public:
         counts_.reset();
         packed_.reset();
         staging_.reset();
+        trace_records_.reset();
     }
 
 public:
@@ -202,6 +222,30 @@ public:
             return 0;
         };
         at_npu::native::OpCommand::RunOpApiV2("HiSparsePrefetchWait", enqueue);
+    }
+
+    void enable_trace()
+    {
+        TORCH_CHECK(cpu_mapped_, "HiSparse transfer tracing requires mapped Host control");
+        std::call_once(trace_once_, [this] {
+            trace_records_ = std::make_unique<TraceRecord[]>(TRACE_LIMIT);
+            trace_enabled_.store(true, std::memory_order_release);
+        });
+    }
+
+    // [group start, pack start, DMA start, DMA end, ready end, rows] per
+    // follower. All timestamps are CLOCK_REALTIME nanoseconds. Empty packets
+    // have a zero-length DMA interval. A failed transfer reports -1 rows.
+    std::vector<int64_t> trace() const
+    {
+        const auto n = trace_size_.load(std::memory_order_acquire);
+        std::vector<int64_t> result;
+        result.reserve(n * 6);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& row = trace_records_[i];
+            result.insert(result.end(), row.begin(), row.end());
+        }
+        return result;
     }
 
     std::vector<int64_t> stats() const
@@ -333,11 +377,22 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         if (rc != ACL_SUCCESS) fail_closed("could not publish completion on recovery stream", rc);
     }
 
-    static bool write_grouped_rows(const Batch& batch, size_t& used) noexcept
+    static int64_t realtime_ns() noexcept
     {
-        const auto& first = *batch[0];
-        const size_t capacity = first.capacity_ / batch.size();
-        const size_t host_rows = std::min({first.host_rows_, batch[1]->host_rows_, batch[2]->host_rows_});
+        timespec now{};
+        clock_gettime(CLOCK_REALTIME, &now);
+        return static_cast<int64_t>(now.tv_sec) * 1000000000LL + now.tv_nsec;
+    }
+
+    // Both native modes send only the live payload, then a separate 8-byte
+    // ready word. One job packs its own rows, three interleave by miss ordinal.
+    template <size_t Layers>
+    static bool write_mapped_rows(const Job* jobs, size_t& used, CpuPrefetch::TraceRecord* trace) noexcept
+    {
+        const auto& first = *jobs[0];
+        const size_t capacity = first.capacity_ / Layers;
+        size_t host_rows = first.host_rows_;
+        for (size_t i = 1; i < Layers; ++i) host_rows = std::min(host_rows, jobs[i]->host_rows_);
         const size_t width = first.bytes_;
         auto* dest = first.header_ + CpuPrefetch::HEADER;
         for (size_t row = 0; row < first.queries_; ++row) {
@@ -347,38 +402,52 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 const size_t index = first.src_[row * first.topk_ + col];
                 if (index >= host_rows) return false;
                 const size_t offset = index * width;
-                for (const auto& job : batch) {
-                    std::memcpy(dest, job->cache_ + offset, width);
+                for (size_t i = 0; i < Layers; ++i) {
+                    std::memcpy(dest, jobs[i]->cache_ + offset, width);
                     dest += width;
                 }
             }
             used += count;
         }
-        if (!used) return true;
-        size_t bytes = used * batch.size() * width;
+        size_t bytes = used * Layers * width;
         uint64_t src = reinterpret_cast<uint64_t>(first.header_ + CpuPrefetch::HEADER);
         uint64_t dst = first.destination_ + CpuPrefetch::HEADER;
-        return first.writer_(&dst, &src, &bytes, 1) == 0;
+        if (trace) (*trace)[2] = realtime_ns();
+        const bool success = !used || first.writer_(&dst, &src, &bytes, 1) == 0;
+        if (trace) (*trace)[3] = used ? realtime_ns() : (*trace)[2];
+        return success;
     }
 
-    void complete_grouped(const Batch& batch) noexcept
+    template <size_t Layers>
+    void complete_mapped(const Job* jobs, int64_t group_start) noexcept
     {
         size_t used = 0;
-        const bool success = write_grouped_rows(batch, used);
-        for (const auto& job : batch) {
-            job->calls_.fetch_add(1, std::memory_order_relaxed);
-            if (!success) job->fallbacks_.fetch_add(1, std::memory_order_relaxed);
-            else if (used) job->rows_.fetch_add(used, std::memory_order_relaxed);
+        CpuPrefetch::TraceRecord trace{};
+        if (group_start) {
+            trace[0] = group_start;
+            trace[1] = realtime_ns();
         }
-        // The reserve kernel cleared ready before dispatch. One word publishes
-        // the result for all three layers, including rejection of a partial DMA.
-        const auto& first = *batch[0];
+        const bool success = write_mapped_rows<Layers>(jobs, used, group_start ? &trace : nullptr);
+        // The reservation cleared ready. Reject any partial write with a
+        // single status that the nonblocking consumers can inspect directly.
+        const auto& first = *jobs[0];
         const uint64_t ready = success ? 1 : 2;
         auto* source = first.header_ + CpuPrefetch::READY_OFFSET;
         std::memcpy(source, &ready, sizeof(ready));
         const auto rc = copy_(first.destination_ + CpuPrefetch::READY_OFFSET, sizeof(ready),
                               reinterpret_cast<uint64_t>(source), sizeof(ready));
-        if (rc != 0) fail_closed("ambiguous grouped ready publication", rc);
+        if (rc != 0) fail_closed("ambiguous mapped ready publication", rc);
+        if (group_start) {
+            trace[4] = realtime_ns();
+            trace[5] = success ? static_cast<int64_t>(used) : -1;
+        }
+        for (size_t i = 0; i < Layers; ++i) {
+            const auto& job = jobs[i];
+            job->calls_.fetch_add(1, std::memory_order_relaxed);
+            if (!success) job->fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            else if (used) job->rows_.fetch_add(used, std::memory_order_relaxed);
+            if (group_start && job->trace_enabled_.load(std::memory_order_acquire)) job->append_trace(trace);
+        }
     }
 
     void run() noexcept
@@ -434,8 +503,16 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 valid = read_snapshot(batch);
                 if (!valid) snapshot_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             }
-            if (grouped) {
-                complete_grouped(batch);
+            if (mode == DescriptorMode::Mapped) {
+                const bool tracing = std::any_of(batch.begin(), batch.end(), [](const Job& job) {
+                    return job->trace_enabled_.load(std::memory_order_acquire);
+                });
+                const auto group_start = tracing ? realtime_ns() : 0;
+                if (grouped) {
+                    complete_mapped<3>(batch.data(), group_start);
+                } else {
+                    for (const auto& job : batch) complete_mapped<1>(&job, group_start);
+                }
             } else {
                 for (auto& job : batch) complete(*job, valid, epoch_mode);
             }

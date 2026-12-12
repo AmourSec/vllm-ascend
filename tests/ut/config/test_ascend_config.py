@@ -2449,7 +2449,15 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
         self.assertIs(build(hisparse_ordered_plan=True).hisparse_cpu_prefetch, False)
         self.assertIs(build(hisparse_cpu_prefetch="false").hisparse_cpu_prefetch, False)
-        self.assertIs(build(hisparse_ordered_plan=True, hisparse_cpu_prefetch=True).hisparse_cpu_prefetch, True)
+        enabled = dict(hisparse_ordered_plan=True, hisparse_cpu_prefetch=True)
+        config = build(**enabled)
+        self.assertIs(config.hisparse_cpu_prefetch, True)
+        self.assertIs(config.hisparse_cpu_prefetch_layerwise, False)
+        self.assertIs(build(**enabled, hisparse_cpu_prefetch_layerwise=True).hisparse_cpu_prefetch_layerwise, True)
+        with self.assertRaisesRegex(ValueError, "hisparse_cpu_prefetch_layerwise requires hisparse_cpu_prefetch"):
+            build(hisparse_ordered_plan=True, hisparse_cpu_prefetch_layerwise=True)
+        with self.assertRaisesRegex(ValidationError, "hisparse_cpu_prefetch_layerwise"):
+            build(**enabled, hisparse_cpu_prefetch_layerwise="invalid")
         with self.assertRaisesRegex(ValueError, "hisparse_cpu_prefetch requires hisparse_ordered_plan"):
             build(hisparse_cpu_prefetch=True)
         with self.assertRaisesRegex(ValidationError, "hisparse_cpu_prefetch"):

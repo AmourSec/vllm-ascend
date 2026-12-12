@@ -276,12 +276,34 @@ def test_cpu_prefetch_callback_replays_side_stream_copies_and_recovers_from_over
         mapping.close()
 
 
-@pytest.mark.parametrize("transport", ["mapped", "snapshot"])
+def _check_mapped_traces(jobs, expected_rows, layerwise):
+    histories = []
+    for job in jobs:
+        # Sampling a second time must preserve the accumulated trace.
+        job.enable_trace()
+        values = list(job.trace())
+        assert len(values) == 6 * len(expected_rows)
+        histories.append([values[i : i + 6] for i in range(0, len(values), 6)])
+    for n, first, second, third in zip(expected_rows, *histories, strict=True):
+        for start, pack, dma_start, dma_end, ready, rows in (first, second, third):
+            assert rows == n
+            assert 0 < start <= pack <= dma_start <= dma_end <= ready
+            if n == 0:
+                assert dma_start == dma_end
+        if layerwise:
+            assert first[0] == second[0] == third[0]
+            assert first[4] <= second[1] and second[4] <= third[1]
+        else:
+            assert first == second == third
+
+
+@pytest.mark.parametrize("transport", ["mapped", "layerwise", "snapshot"])
 def test_snapshot_worker_staged_and_fallback_refills_with_changed_descriptors(transport, monkeypatch):
     """Separate graph production and consumption to force both sources deterministically."""
     from importlib import import_module
 
     from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch, PrefetchStorage
+    from vllm_ascend.hisparse.host_pool import NativeHostMappingUnavailable
     from vllm_ascend.utils import bootstrap_custom_op_env
 
     bootstrap_custom_op_env()
@@ -304,10 +326,16 @@ def test_snapshot_worker_staged_and_fallback_refills_with_changed_descriptors(tr
                 raise cpu_prefetch.NativeHostMappingUnavailable("Simulated missing native Host mapping")
 
             monkeypatch.setattr(cpu_prefetch, "NativePrefetchControl", unavailable)
-        storage = PrefetchStorage(src.device, rows, topk, width)
-        if transport == "mapped" and storage.native_control is None:
+        layerwise = transport == "layerwise"
+        try:
+            storage = PrefetchStorage(src.device, rows, topk, width, layerwise=layerwise)
+        except NativeHostMappingUnavailable:
+            if not layerwise:
+                raise
+            pytest.skip("Layerwise transfer requires native mapped Host control.")
+        if transport != "snapshot" and storage.native_control is None:
             pytest.skip("The running driver does not expose native mapped Host control.")
-        assert (storage.native_control is not None) == (transport == "mapped")
+        assert (storage.native_control is not None) == (transport != "snapshot")
         binding = CpuPrefetch(storage, measure=True)
         for i in range(3):
             binding.bind(i, mapping, arena[i], slab[:, i])
@@ -332,7 +360,14 @@ def test_snapshot_worker_staged_and_fallback_refills_with_changed_descriptors(tr
             with torch.npu.graph(graph):
                 forward()
             graphs.append(graph)
-        for n, staged in ((1, True), (31, False), (9, True)):
+        if storage.native_control is not None:
+            torch.npu.synchronize()
+            storage.worker.drain()
+            for job in binding.jobs[rows]:
+                assert not job.trace()
+                job.enable_trace()
+        cases = ((1, 1), (31, 2), (9, 3)) if layerwise else ((1, 3), (31, 0), (9, 3))
+        for n, ready_layers in cases:
             source = torch.randperm(512, generator=gen, dtype=torch.int32)[: n + 1]
             dest = torch.randperm(512, generator=gen, dtype=torch.int32)[: n + 1]
             src[0, :n].copy_(source[:n])
@@ -348,18 +383,50 @@ def test_snapshot_worker_staged_and_fallback_refills_with_changed_descriptors(tr
             # Mutating Host after an acknowledged, complete gather distinguishes
             # staged data from accidental MTE reads. Inactive groups must use Host.
             expected = torch.full(slab.shape, 193, dtype=torch.uint8)
-            if not staged:
+            if layerwise:
+                # Hide the last completions after the real H2Ds to replay
+                # partial readiness without racing the CPU worker.
+                ready = [packet[32:40].view(torch.int64) for packet in storage.staging]
+                assert [word.item() for word in ready] == [1, 1, 1]
+                for word in ready[ready_layers:]:
+                    word.zero_()
+            elif not ready_layers:
                 storage.control[1].zero_()
             for i in range(3):
                 payload = arena[i, source.long()].clone()
                 changed = payload.bitwise_xor(0xA5)
                 arena[i, source.long()] = changed
-                expected[dest.long() // block, i, dest.long() % block] = payload if staged else changed
+                expected[dest.long() // block, i, dest.long() % block] = payload if i < ready_layers else changed
             graphs[1].replay()
             torch.npu.synchronize()
             torch.testing.assert_close(slab.cpu(), expected, rtol=0, atol=0)
-            for a, b in zip(before, binding.consumption()):
-                assert tuple(y - x for x, y in zip(a, b)) == (1, n + 1 if staged else 0, 0 if staged else n + 1)
+            for i, (a, b) in enumerate(zip(before, binding.consumption(), strict=True)):
+                staged = n + 1 if i < ready_layers else 0
+                assert tuple(y - x for x, y in zip(a, b)) == (1, staged, n + 1 - staged)
+            if layerwise and ready_layers < 3:
+                # Earlier completions must not let the next graph overwrite
+                # the mapped inputs still owned by the final follower.
+                ticket = storage.mailbox.item()
+                src.fill_(3)
+                counts.fill_(2)
+                graphs[0].replay()
+                torch.npu.synchronize()
+                assert storage.control.cpu().tolist()[:2] == [ticket, 0]
+                assert storage.mailbox.item() == ticket
+                assert storage.counts.tolist() == [n, 1]
+                torch.testing.assert_close(storage.source[0, :n], source[:n])
+                assert storage.source[1, 0].item() == source[n].item()
+                for word in ready[ready_layers:]:
+                    word.fill_(1)
+        if storage.native_control is not None:
+            # An empty ticket still publishes ready. Busy reservations above
+            # must not contribute a trace record for any follower.
+            counts.zero_()
+            graphs[0].replay()
+            torch.npu.synchronize()
+            storage.worker.drain()
+            assert all(packet[32:40].view(torch.int64).item() == 1 for packet in storage.staging)
+            _check_mapped_traces(binding.jobs[rows], [n + 1 for n, _ in cases] + [0], layerwise)
     finally:
         torch.npu.synchronize()
         for graph in graphs:

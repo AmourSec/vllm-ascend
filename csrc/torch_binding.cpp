@@ -2848,6 +2848,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
               torch::arg("staging"), torch::arg("is_cpu_mapped") = false})
         .def("submit", &vllm_ascend::hisparse::CpuPrefetch::submit)
         .def("wait_ready", &vllm_ascend::hisparse::CpuPrefetch::wait_ready)
+        .def("enable_trace", &vllm_ascend::hisparse::CpuPrefetch::enable_trace)
+        .def("trace", &vllm_ascend::hisparse::CpuPrefetch::trace)
         .def("stats", &vllm_ascend::hisparse::CpuPrefetch::stats);
     ops.class_<vllm_ascend::hisparse::PrefetchWorker>("HiSparsePrefetchWorker")
         .def(torch::init<at::Tensor, bool>(), "", {torch::arg("mailbox"), torch::arg("is_cpu_mapped") = false})

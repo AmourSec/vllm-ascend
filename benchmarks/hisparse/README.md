@@ -567,3 +567,8 @@ Profiler 运行单独核对 token 和采样步，不给出 TPOT。
 合计时间从 445.667 µs 增至 455.227 µs。两侧均无独立票号 kernel。
 这些数值取自 `task_time.csv`，不会计入 CPU 驱动中的完整 H2D，不能用来
 分摊整网加速。额外的 Worker 内存 profiling 回归另通过 7 项和 4 个子测试。
+
+## 追加对照实验
+
+[19 层 GLM-5.2 同卡比较逐层发送和三层合包](send_mode.md) 给出了原生发送开关、
+ABBA 计时命令、各层 miss KV 实际消费比例和 CPU 驱动调用与 NPU 计算的时间线。

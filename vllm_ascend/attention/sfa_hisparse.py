@@ -267,14 +267,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
             and supports_ordered_qli(self.indexer)
         )
         if self._ordered_qli:
-            self.hisparse_cache.runtime.index_group._ascend_ordered = True
-            self.hisparse_cache.runtime.index_group._ascend_cpu_prefetch = get_ascend_config().hisparse_cpu_prefetch
+            group = self.hisparse_cache.runtime.index_group
+            config = get_ascend_config()
+            group._ascend_ordered = True
+            group._ascend_cpu_prefetch = config.hisparse_cpu_prefetch
+            group._ascend_cpu_prefetch_layerwise = config.hisparse_cpu_prefetch_layerwise
             extension = self.vllm_config.parallel_config.worker_extension_cls
             if extension:
                 from vllm.utils.import_utils import resolve_obj_by_qualname
 
                 self._observe_plan = getattr(resolve_obj_by_qualname(extension), "observe_hisparse_plan", None)
-            self.hisparse_cache.runtime.index_group._ascend_measure_prefetch = self._observe_plan is not None
+            group._ascend_measure_prefetch = self._observe_plan is not None
             logger.info_once("[hisparse] Ordered FP8 indexer and SparseKvPlan enabled.", scope="process")
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
