@@ -13,6 +13,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -333,18 +334,25 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         if (rc != ACL_SUCCESS) fail_closed("could not publish completion on recovery stream", rc);
     }
 
-    bool write_grouped_rows(const Batch& batch, size_t& used) noexcept
+    // Partition the compact stream by ordinal, including when one query
+    // accounts for almost all misses. Only the polling thread submits DMA.
+    static bool gather_range(const Batch& batch, size_t begin, size_t end) noexcept
     {
         const auto& first = *batch[0];
-        const size_t capacity = first.capacity_ / batch.size();
         const size_t host_rows = std::min({first.host_rows_, batch[1]->host_rows_, batch[2]->host_rows_});
         const size_t width = first.bytes_;
-        auto* dest = first.header_ + CpuPrefetch::HEADER;
-        for (size_t row = 0; row < first.queries_; ++row) {
+        auto* dest = first.header_ + CpuPrefetch::HEADER + begin * batch.size() * width;
+        size_t left = end - begin;
+        for (size_t row = 0; left && row < first.queries_; ++row) {
             const size_t count = first.sizes_[row];
-            if (count > first.topk_ || count > capacity - used) return false;
-            for (size_t col = 0; col < count; ++col) {
-                const size_t index = first.src_[row * first.topk_ + col];
+            if (begin >= count) {
+                begin -= count;
+                continue;
+            }
+            const size_t take = std::min(left, count - begin);
+            const auto* ids = first.src_ + row * first.topk_ + begin;
+            for (size_t col = 0; col < take; ++col) {
+                const size_t index = ids[col];
                 if (index >= host_rows) return false;
                 const size_t offset = index * width;
                 for (const auto& job : batch) {
@@ -352,10 +360,93 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                     dest += width;
                 }
             }
+            left -= take;
+            begin = 0;
+        }
+        return left == 0;
+    }
+
+    // One producer per geometry. The Batch remains pinned by run() until
+    // all helpers have joined the group, including malformed packets.
+    class GatherPool {
+        static constexpr size_t LANES = 4;
+        std::array<std::thread, LANES - 1> helpers_;
+        std::mutex mutex_;
+        std::condition_variable work_, done_;
+        const Batch* batch_{};
+        size_t rows_{}, generation_{}, pending_{};
+        bool stop_{false}, valid_{true};
+
+        void loop(size_t lane) noexcept
+        {
+            size_t seen = 0;
+            std::unique_lock<std::mutex> lock(mutex_);
+            for (;;) {
+                work_.wait(lock, [&] { return stop_ || generation_ != seen; });
+                if (stop_) return;
+                seen = generation_;
+                lock.unlock();
+                const bool ok = gather_range(*batch_, rows_ * lane / LANES, rows_ * (lane + 1) / LANES);
+                lock.lock();
+                valid_ &= ok;
+                if (!--pending_) done_.notify_one();
+            }
+        }
+
+    public:
+        void start() noexcept
+        {
+            try {
+                for (size_t i = 0; i < helpers_.size(); ++i)
+                    helpers_[i] = std::thread(&GatherPool::loop, this, i + 1);
+            } catch (const std::system_error&) {
+                close();  // The polling thread can handle the entire packet.
+            }
+        }
+
+        void close() noexcept
+        {
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                stop_ = true;
+            }
+            work_.notify_all();
+            for (auto& thread : helpers_)
+                if (thread.joinable()) thread.join();
+        }
+
+        bool gather(const Batch& batch, size_t rows) noexcept
+        {
+            if (rows < 2048 || !helpers_[0].joinable()) return gather_range(batch, 0, rows);
+            std::unique_lock<std::mutex> lock(mutex_);
+            batch_ = &batch;
+            rows_ = rows;
+            pending_ = helpers_.size();
+            valid_ = true;
+            ++generation_;
+            lock.unlock();
+            work_.notify_all();
+            const bool ok = gather_range(batch, 0, rows / LANES);
+            lock.lock();
+            done_.wait(lock, [&] { return pending_ == 0; });
+            batch_ = nullptr;
+            return ok && valid_;
+        }
+    } gather_pool_;
+
+    bool write_grouped_rows(const Batch& batch, size_t& used) noexcept
+    {
+        const auto& first = *batch[0];
+        const size_t capacity = first.capacity_ / batch.size();
+        // Reject impossible packets before touching any KV bytes.
+        for (size_t row = 0; row < first.queries_; ++row) {
+            const size_t count = first.sizes_[row];
+            if (count > first.topk_ || count > capacity - used) return false;
             used += count;
         }
         if (!used) return true;
-        const size_t bytes = used * batch.size() * width;
+        if (!gather_pool_.gather(batch, used)) return false;
+        const size_t bytes = used * batch.size() * first.bytes_;
         auto* dst = reinterpret_cast<void*>(first.destination_ + CpuPrefetch::HEADER);
         return aclrtMemcpyAsync(dst, bytes, first.header_ + CpuPrefetch::HEADER, bytes,
                                 ACL_MEMCPY_HOST_TO_DEVICE, worker_stream_) == ACL_SUCCESS;
@@ -390,6 +481,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         }
         initialized_.notify_one();
         if (rc != ACL_SUCCESS) return;
+        if (cpu_mapped_) gather_pool_.start();
         uint64_t previous_ticket = 0;
         for (;;) {
             // Poll without holding a physical core for an idle binding.
@@ -441,6 +533,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
             if (epoch_mode) completed_ticket_.store(ticket, std::memory_order_release);
             else legacy_active_.store(false, std::memory_order_release);
         }
+        if (cpu_mapped_) gather_pool_.close();
         (void)aclrtDestroyStream(worker_stream_);
     }
 
@@ -573,6 +666,11 @@ private:
             TORCH_CHECK(j && j->staging_.device().index() == device_ && j->destination_ % 32 == 0,
                         "HiSparse follower staging must be 32-byte aligned on the worker NPU");
             TORCH_CHECK(j->cpu_mapped_ == cpu_mapped_, "HiSparse job and worker descriptor modes must match");
+            if (grouped) {
+                TORCH_CHECK(!overlaps(j->packed_, j->host_) && !overlaps(j->packed_, mailbox_) &&
+                            !overlaps(j->packed_, j->source_) && !overlaps(j->packed_, j->counts_),
+                            "HiSparse gather output must not alias its inputs or mailbox");
+            }
             if (cpu_mapped_) {
                 TORCH_CHECK(j->source_.is_alias_of(mailbox_) && j->counts_.is_alias_of(mailbox_) &&
                             !overlaps(j->source_, mailbox_) && !overlaps(j->counts_, mailbox_) &&
