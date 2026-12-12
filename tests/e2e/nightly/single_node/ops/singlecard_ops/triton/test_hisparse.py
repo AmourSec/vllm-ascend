@@ -11,6 +11,7 @@ import torch_npu  # noqa: F401
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.cache_ops import (
     HiSparseNPUOps,
+    clear_empty_attention,
     gather_resident_rows,
     pack_attention_rows,
     scatter_packed_kv,
@@ -20,6 +21,37 @@ from vllm_ascend.hisparse.host_pool import allocate_mapped_host
 pytestmark = [
     pytest.mark.skipif(not is_950(), reason="HiSparse Triton tests require Ascend 950 (A5)"),
 ]
+
+
+@pytest.mark.parametrize("heads", [8, 16, 32, 64, 128, 7])
+def test_clear_empty_attention_replay(heads):
+    rows = 16
+    lengths = torch.ones(rows, device="npu", dtype=torch.int32)
+    output = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device="npu")
+
+    def forward():
+        clear_empty_attention(output, lengths, lengths == 0)
+
+    graph = torch.npu.NPUGraph()
+    try:
+        output.zero_()
+        forward()
+        torch.npu.synchronize()
+        with torch.npu.graph(graph):
+            forward()
+        for live in (torch.arange(rows) % 2, torch.arange(rows) % 3, torch.ones(rows), torch.zeros(rows)):
+            lengths.copy_(live.int())
+            data = torch.randn(output.shape, dtype=torch.bfloat16)
+            # Include NaNs even on valid rows. All surviving bits must be unchanged.
+            data[:, :, ::17] = float("nan")
+            output.copy_(data)
+            graph.replay()
+            torch.npu.synchronize()
+            data[live == 0] = 0
+            assert torch.equal(output.cpu().view(torch.uint8), data.view(torch.uint8))
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
 
 
 @pytest.mark.parametrize("capture", [False, True])

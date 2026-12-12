@@ -433,3 +433,12 @@ def _invalidate_recycled_groups(
         low = tl.where(advance, middle + 1, low)
     key = tl.load(blocks + low, mask=valid & (low < BLOCK_COUNT), other=0)
     tl.store(table + state * HOT + slot, _INVALID_INDEX, mask=valid & (low < BLOCK_COUNT) & (key == page))
+
+
+@triton.jit
+def clear_empty_attention_kernel(output, lengths, TILES: tl.constexpr, BLOCK: tl.constexpr):
+    tile = tl.program_id(0)
+    row = tile // TILES
+    if tl.load(lengths + row) == 0:
+        offsets = tile * BLOCK + tl.arange(0, BLOCK)
+        tl.store(output + offsets, tl.full((BLOCK,), 0, tl.bfloat16))

@@ -837,7 +837,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
             if packed_kv is not None:
                 # The packed operator allocates its own output, distinct from Q and KV.
-                result.masked_fill_(empty[:, None, None], 0)
+                cache_ops.clear_empty_attention(result, valid_lengths, empty)
             else:
                 result = result.masked_fill(empty[:, None, None], 0)
             outputs.append(result)
