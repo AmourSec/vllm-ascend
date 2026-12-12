@@ -1224,6 +1224,33 @@ def test_ordered_leader_passes_live_writer_slots_and_clears_them_for_mixed_batch
 
 
 class TestOrderedPrefetchDispatch(TestCase):
+    def test_attention_pack_limits_tiling_to_supported_decode_shapes(self):
+        for rows, topk, dtype, a5, tiled in (
+            (32, 2048, torch.bfloat16, True, True),
+            (33, 2048, torch.bfloat16, True, False),
+            (4, 1024, torch.bfloat16, True, False),
+            (4, 2048, torch.float16, True, False),
+            (4, 2048, torch.bfloat16, False, False),
+        ):
+            with (
+                self.subTest(rows=rows, topk=topk, dtype=dtype, a5=a5),
+                patch.object(hisparse_ops, "_check_packed_cache"),
+                patch.object(hisparse_ops, "is_950", return_value=a5),
+                patch.object(hisparse_ops, "pack_attention_rows_kernel") as generic,
+                patch.object(hisparse_ops, "pack_attention_rows_tiled_kernel") as fast,
+            ):
+                cache = torch.empty((2, 2, 128, 576), device="meta", dtype=dtype)[:, 1]
+                ids = torch.empty((rows, topk + 7), device="meta", dtype=torch.int32)[:, :topk]
+                latent = torch.empty((rows, topk, 512), device="meta", dtype=dtype)
+                rope = torch.empty((rows, topk, 64), device="meta", dtype=dtype)
+                hisparse_ops.pack_attention_rows(cache, ids, latent, rope, 512)
+                selected, unused = (fast, generic) if tiled else (generic, fast)
+                unused.__getitem__.assert_not_called()
+                selected.__getitem__.assert_called_once_with((rows * topk // 32,) if tiled else (rows, topk))
+                options = selected.__getitem__.return_value.call_args.kwargs
+                self.assertEqual(options["INDEX_STRIDE"], topk + 7)
+                self.assertEqual(options["CACHE_STRIDE"], 2 * 128 * 576)
+
     def test_job_registration_retries_without_caching_an_unregistered_shape(self):
         from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch
 
