@@ -16,6 +16,7 @@ from vllm.triton_utils import triton
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
+    clear_empty_attention_kernel,
     gather_resident_rows_kernel,
     gather_rows_kernel,
     invalidate_kernel,
@@ -563,6 +564,27 @@ def gather_resident_rows(source: torch.Tensor, destination: torch.Tensor, row_id
         BLOCK_BYTES=block_bytes,
         multibuffer=False,
     )
+
+
+def clear_empty_attention(output, lengths, empty) -> None:
+    """Only write empty rows. The packed SFA output is freshly allocated."""
+    if (
+        output.device.type == "npu"
+        and output.ndim == 3
+        and output.is_contiguous()
+        and output.dtype == torch.bfloat16
+        and output.size(2) == 512
+        and output.size(1) in (8, 16, 32, 64, 128)
+        and lengths.shape == (output.size(0),)
+        and lengths.is_contiguous()
+        and lengths.device == output.device
+        and lengths.dtype == torch.int32
+    ):
+        block = 4096
+        tiles = output.size(1) * 512 // block
+        clear_empty_attention_kernel[(output.size(0) * tiles,)](output, lengths, TILES=tiles, BLOCK=block)
+    else:
+        output.masked_fill_(empty[:, None, None], 0)
 
 
 def pack_attention_rows(packed_cache, physical_topk, selected_latent_out, selected_rope_out, latent_dim) -> None:
