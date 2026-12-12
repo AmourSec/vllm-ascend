@@ -590,6 +590,16 @@ def pack_attention_rows(packed_cache, physical_topk, selected_latent_out, select
         and is_950()
     ):
         tile = 32
+        # Move two aligned BF16 values per lane. Keep BF16 views for odd
+        # offsets or interleaved pages with an odd stride. No dtype conversion.
+        lanes = 1
+        if packed_cache.stride(0) % 2 == 0 and all(
+            t.storage_offset() % 2 == 0 for t in (packed_cache, selected_latent_out, selected_rope_out)
+        ):
+            lanes = 2
+            packed_cache = packed_cache.view(torch.int32)
+            selected_latent_out = selected_latent_out.view(-1).view(torch.int32)
+            selected_rope_out = selected_rope_out.view(-1).view(torch.int32)
         pack_attention_rows_tiled_kernel[(rows * topk // tile,)](
             packed_cache,
             physical_topk,
@@ -599,6 +609,7 @@ def pack_attention_rows(packed_cache, physical_topk, selected_latent_out, select
             CACHE_STRIDE=packed_cache.stride(0),
             INDEX_STRIDE=physical_topk.stride(0),
             TILE=tile,
+            LANES=lanes,
             multibuffer=False,
         )
         return

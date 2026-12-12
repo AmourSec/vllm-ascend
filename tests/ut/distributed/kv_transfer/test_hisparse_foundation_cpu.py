@@ -1256,7 +1256,32 @@ class TestOrderedPrefetchDispatch(TestCase):
                 selected.__getitem__.assert_called_once_with((rows * topk // 32,) if tiled else (rows, topk))
                 options = selected.__getitem__.return_value.call_args.kwargs
                 self.assertEqual(options["INDEX_STRIDE"], topk + 7)
-                self.assertEqual(options["CACHE_STRIDE"], 2 * 128 * 576)
+                self.assertEqual(options["CACHE_STRIDE"], (1 if tiled else 2) * 128 * 576)
+                if tiled:
+                    self.assertEqual(options["LANES"], 2)
+                    self.assertEqual(selected.__getitem__.return_value.call_args.args[0].dtype, torch.int32)
+
+    def test_attention_pack_keeps_bf16_on_odd_views(self):
+        with (
+            patch.object(hisparse_ops, "_check_packed_cache"),
+            patch.object(hisparse_ops, "is_950", return_value=True),
+            patch.object(hisparse_ops, "pack_attention_rows_tiled_kernel") as fast,
+        ):
+            ids = torch.empty((2, 2048), device="meta", dtype=torch.int32)
+            for odd in range(4):
+                with self.subTest(odd=odd):
+                    tensors = [
+                        torch.empty(size + 1, device="meta", dtype=torch.bfloat16)[int(i == odd) :][:size]
+                        for i, size in enumerate((2 * 128 * 576, 2 * 2048 * 512, 2 * 2048 * 64))
+                    ]
+                    cache, latent, rope = tensors
+                    stride = 128 * 576 + int(odd == 3)
+                    cache = cache.as_strided((2, 128, 576), (stride, 576, 1))
+                    hisparse_ops.pack_attention_rows(cache, ids, latent, rope, 512)
+                    launch = fast.__getitem__.return_value.call_args
+                    self.assertEqual(launch.kwargs["LANES"], 1)
+                    self.assertEqual(launch.kwargs["CACHE_STRIDE"], stride)
+                    self.assertEqual(launch.args[0].dtype, torch.bfloat16)
 
     def test_job_registration_retries_without_caching_an_unregistered_shape(self):
         from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch

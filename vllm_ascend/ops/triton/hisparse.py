@@ -296,6 +296,7 @@ def pack_attention_rows_tiled_kernel(
     CACHE_STRIDE: tl.constexpr,
     INDEX_STRIDE: tl.constexpr,
     TILE: tl.constexpr,
+    LANES: tl.constexpr,
 ):
     # One tile stays within one TopK row. Split the two dense output planes
     # directly so the 576-element input never needs a 1024-element mask.
@@ -303,16 +304,16 @@ def pack_attention_rows_tiled_kernel(
     physical = tl.load(indices + (out // 2048) * INDEX_STRIDE + out % 2048)
     valid = (physical >= 0) & (physical < CACHE_ROWS)
     safe = tl.where(valid, physical, 0).to(tl.int64)
-    if CACHE_STRIDE == 128 * 576:
-        base = safe * 576
+    if CACHE_STRIDE == 128 * (576 // LANES):
+        base = safe * (576 // LANES)
     else:
-        base = safe // 128 * CACHE_STRIDE + safe % 128 * 576
-    i = tl.arange(0, 512)
-    r = tl.arange(0, 64)
+        base = safe // 128 * CACHE_STRIDE + safe % 128 * (576 // LANES)
+    i = tl.arange(0, 512 // LANES)
+    r = tl.arange(0, 64 // LANES)
     a = tl.load(cache + base[:, None] + i[None, :])
-    b = tl.load(cache + base[:, None] + 512 + r[None, :])
-    tl.store(latent + out[:, None] * 512 + i[None, :], tl.where(valid[:, None], a, 0.0))
-    tl.store(rope + out[:, None] * 64 + r[None, :], tl.where(valid[:, None], b, 0.0))
+    b = tl.load(cache + base[:, None] + (512 // LANES) + r[None, :])
+    tl.store(latent + out[:, None] * (512 // LANES) + i[None, :], tl.where(valid[:, None], a, 0))
+    tl.store(rope + out[:, None] * (64 // LANES) + r[None, :], tl.where(valid[:, None], b, 0))
 
 
 @triton.jit
