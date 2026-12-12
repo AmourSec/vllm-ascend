@@ -1009,6 +1009,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     prefetch=prefetch,
                 )
             )
+            if (prefetch is not None and prefetch.attention_rows is not None
+                    and prefetch.storage.native_control is not None and not prefetch.single_row):
+                from vllm.forward_context import get_forward_context
+                ctx = get_forward_context()
+                nxt = 0 if ops.follower is None else ops.follower + 1
+                if nxt < len(prefetch.staged):
+                    ctx.next_hisparse = (prefetch, nxt, prefetch.attention_rows, torch.npu.current_stream())
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
             query_rope = q_pe[num_decode:] if q_pe is not None else None
