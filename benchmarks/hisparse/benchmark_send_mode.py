@@ -97,6 +97,8 @@ def run_window(model, prompts, sampling, args, steps, profiling=False):
     for request, prompt in zip(ids, prompts, strict=True):
         engine.add_request(request, prompt, sampling)
     first = {}
+    cached = {}
+    required_prefix = getattr(args, "required_prefix", 0)
     tokens = {rid: [] for rid in ids}
     done = set()
     samples = []
@@ -111,8 +113,14 @@ def run_window(model, prompts, sampling, args, steps, profiling=False):
         for output in outputs:
             rid = output.request_id
             current = output.outputs[0].token_ids
-            if current:
-                first.setdefault(rid, step)
+            if current and rid not in first:
+                if required_prefix:
+                    if output.num_cached_tokens != required_prefix:
+                        raise ValueError(
+                            f"{rid} expected {required_prefix} cached tokens, saw {output.num_cached_tokens}"
+                        )
+                    cached[rid] = output.num_cached_tokens
+                first[rid] = step
             tokens[rid] = list(current)
             if output.finished:
                 done.add(rid)
@@ -124,6 +132,8 @@ def run_window(model, prompts, sampling, args, steps, profiling=False):
         return state
 
     while len(first) != len(ids) or warmup:
+        if required_prefix and len(first) < len(ids) and step >= 2 * len(ids) + 2:
+            raise ValueError("Expected a shared prefix and prompt admission without preemption")
         if done or not engine.has_unfinished_requests():
             raise ValueError("Insufficient output length for warmup")
         if len(first) == len(ids):
@@ -153,9 +163,63 @@ def run_window(model, prompts, sampling, args, steps, profiling=False):
         token_ids=[tokens[rid] for rid in ids],
         layers=layers,
     )
+    if required_prefix:
+        report["cached_tokens"] = [cached[rid] for rid in ids]
     if samples:
         report.update(samples=samples, summary=summarize(samples, args.batch))
     return report
+
+
+def load_inputs(args):
+    """Tokenize reconstructed prompts as-is, without duplicating, padding or wrapping them in a chat template."""
+    if args.dataset is None:
+        if args.lines is not None:
+            raise ValueError("--lines requires --dataset")
+        rng = random.Random(args.seed)
+        return [rng.choices(range(256, 32000), k=args.input_len) for _ in range(args.batch)], None
+    if (
+        not args.lines
+        or len(args.lines) != args.batch
+        or len(set(args.lines)) != args.batch
+        or min(args.lines) < 1
+        or args.input_len < 1
+    ):
+        raise ValueError("Provide one distinct, positive JSONL line per request and a positive input length")
+    from tokenizers import Tokenizer
+
+    tokenizer_path = args.model / "tokenizer.json"
+    tokenizer = Tokenizer.from_file(str(tokenizer_path))
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    rows = {}
+    digest = hashlib.sha256()
+    with args.dataset.open("rb") as src:
+        for line, raw in enumerate(src, 1):
+            digest.update(raw)
+            if line not in args.lines:
+                continue
+            text = json.loads(raw)["prompt"]
+            if not isinstance(text, str):
+                raise ValueError(f"Expected a reconstructed string prompt at line {line}")
+            ids = tokenizer.encode(text, add_special_tokens=True).ids
+            if len(ids) < args.input_len:
+                raise ValueError(f"Line {line} has {len(ids)} tokens, need {args.input_len}")
+            rows[line] = ids[: args.input_len], len(ids), hashlib.sha256(text.encode()).hexdigest()
+    if len(rows) != args.batch:
+        raise ValueError("Some requested JSONL lines are missing")
+    inputs, lengths, hashes = zip(*(rows[i] for i in args.lines), strict=True)
+    if len({tuple(ids) for ids in inputs}) != args.batch:
+        raise ValueError("Duplicate token prefixes would change prefix sharing")
+    info = dict(
+        file=args.dataset.name,
+        source_sha256=digest.hexdigest(),
+        lines=args.lines,
+        prompt_sha256s=list(hashes),
+        lengths=list(lengths),
+        tokenizer_sha256=hashlib.sha256(tokenizer_path.read_bytes()).hexdigest(),
+        add_special_tokens=True,
+    )
+    return list(inputs), info
 
 
 def main():
@@ -163,6 +227,8 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--mode", choices=["grouped", "layerwise"], required=True)
+    parser.add_argument("--dataset", type=Path, help="JSONL containing reconstructed prompt strings")
+    parser.add_argument("--lines", type=int, nargs="+", help="One-based JSONL line numbers in request order")
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--input-len", type=int, default=65536)
     parser.add_argument("--output-len", type=int, default=416)
@@ -194,10 +260,12 @@ def main():
     from vllm import LLM, SamplingParams, TokensPrompt
     from vllm.sampling_params import RequestOutputKind
 
-    rng = random.Random(args.seed)
-    inputs = [rng.choices(range(256, 32000), k=args.input_len) for _ in range(args.batch)]
+    inputs, dataset = load_inputs(args)
     prompts = [TokensPrompt(prompt_token_ids=seq) for seq in inputs]
-    workload = {k: v for k, v in vars(args).items() if k not in ("mode", "output", "model", "profile_dir")}
+    excluded = ("mode", "output", "model", "profile_dir", "dataset", "lines")
+    workload = {k: v for k, v in vars(args).items() if k not in excluded}
+    if dataset is not None:
+        workload["dataset"] = dataset
     workload["model"] = str(args.model.resolve())
     workload["prompt_sha256"] = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
     workload["profile"] = bool(args.profile_dir)

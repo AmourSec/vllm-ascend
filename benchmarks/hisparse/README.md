@@ -572,3 +572,7 @@ Profiler 运行单独核对 token 和采样步，不给出 TPOT。
 
 [19 层 GLM-5.2 同卡比较逐层发送和三层合包](send_mode.md) 给出了原生发送开关、
 ABBA 计时命令、各层 miss KV 实际消费比例和 CPU 驱动调用与 NPU 计算的时间线。
+
+[Open-SWE 真实输入下的共享前缀对照](shared_context.md) 使用 18 层 GLM-5.2、
+128,000 个输入 token 和 B4、B8、B16，记录了显存门槛、各层预取覆盖率、
+H2D 与计算重叠及端到端解码时延。
