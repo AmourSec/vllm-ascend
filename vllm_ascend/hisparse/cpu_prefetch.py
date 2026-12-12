@@ -20,6 +20,13 @@ _HEADER = 64
 _MAX_PACKED_ROWS = 16384
 
 
+def _packet_size(rows, topk, row_bytes):
+    # Each slice must start at an address suitable for DMA and the ready word,
+    # including an odd number of compact C8 rows (656 bytes each).
+    payload = min(rows * topk, _MAX_PACKED_ROWS) * row_bytes
+    return _HEADER + (payload + 63) // 64 * 64
+
+
 class _DeviceBuffers(NamedTuple):
     packets: torch.Tensor
     source: torch.Tensor
@@ -37,7 +44,6 @@ class PrefetchStorage:
     """One transfer stream and polling thread shared by equal-sized index groups."""
 
     def __init__(self, device, rows, topk, row_bytes, *, budget: _DeviceBuffers | None = None):
-        payload_bytes = min(rows * topk, _MAX_PACKED_ROWS) * row_bytes
         self.stream = torch.npu.Stream(device=device)
         self.control = budget.control.zero_() if budget else torch.zeros(3, dtype=torch.int64, device=device)
         self.saved_source = self.saved_counts = None
@@ -50,7 +56,7 @@ class PrefetchStorage:
             self.native_control = None
         # Each follower exposes its own ready word. The last packet retires
         # the whole ticket, so the next reservation cannot overwrite an in-flight DMA.
-        size = _HEADER + payload_bytes
+        size = _packet_size(rows, topk, row_bytes)
         packets = budget.packets if budget else torch.empty(_FOLLOWERS * size, dtype=torch.uint8, device=device)
         self.staging = list(packets.split(size))
         for packet in self.staging:
@@ -101,7 +107,7 @@ class PrefetchStorage:
             # and snapshot descriptors without starting a CPU publisher.
             if owner.storage is None and not owner.budget:
                 device, rows, _, _ = geometry
-                packet = _HEADER + min(rows * topk, _MAX_PACKED_ROWS) * row_bytes
+                packet = _packet_size(rows, topk, row_bytes)
                 owner.budget = _DeviceBuffers(
                     torch.empty(_FOLLOWERS * packet, device=device, dtype=torch.uint8),
                     torch.empty((rows, topk), device=device, dtype=torch.int32),
