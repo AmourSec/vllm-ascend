@@ -336,7 +336,10 @@ python "$B" compare ord15.json s2a15.json --ordered-baseline
 
 ## 第三阶段
 
-分支 `codex/stage3-hisparse-cpu-prefetch` 从 `6177594b9` 创建。
+本节记录第三阶段的初始实现。MTP 修复后的发送方式、回归与测试数据见
+[CPU 异步预取的分项对照](cpu_async.md)。
+
+分支 `br_wzj_stage3-hisparse-cpu-prefetch` 从 `6177594b9` 创建。
 参考 `cpu_cover` 的 `06644dd`，特别是 `kv-cpu-cover/host_copy` 的图内
 HostFunc 与逐层事件，以及 `sparse_kv_final_v1/cpu_gather_urma` 的连续暂存区。
 继续使用当前 vLLM 的页表、Plan 和 Host 缓存，保留第二阶段的新 KV 直达路径。
