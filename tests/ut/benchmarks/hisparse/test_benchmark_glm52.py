@@ -253,6 +253,13 @@ class TestGlm52Benchmark(unittest.TestCase):
         ):
             main()
         self.assertIn("--cpu-prefetch requires --ordered", stderr.getvalue())
+        with (
+            patch("sys.argv", ["bench", "run", "model", "out.json", "--ordered", "--packed-sfa"]),
+            patch("sys.stderr", stderr),
+            self.assertRaises(SystemExit),
+        ):
+            main()
+        self.assertIn("--packed-sfa requires --cpu-prefetch", stderr.getvalue())
 
         vllm = Mock()
         vllm.LLM.return_value.get_metrics.return_value = []
@@ -276,6 +283,14 @@ class TestGlm52Benchmark(unittest.TestCase):
             self.assertIs(after["cpu_prefetch"], True)
             self.assertNotIn("cpu_prefetch", after["workload"])
             self.assertEqual(before["workload"], after["workload"])
+            self.assertFalse(after["packed_sfa"])
+            direct = str(Path(tmp) / "direct.json")
+            with patch("sys.argv", ["bench", "run", "model", direct, "--ordered", "--cpu-prefetch", "--packed-sfa"]):
+                main()
+            self.assertTrue(vllm.LLM.call_args.kwargs["additional_config"]["hisparse_packed_sfa"])
+            candidate = json.loads(Path(direct).read_bytes())
+            self.assertTrue(candidate["packed_sfa"])
+            self.assertEqual(candidate["workload"], before["workload"])
             flags = ["--ordered-baseline", "--require-cpu-prefetch"]
             with patch("sys.argv", ["bench", "compare", *paths, *flags]):
                 main()

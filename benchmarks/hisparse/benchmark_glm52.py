@@ -51,6 +51,8 @@ def engine_options(args):
         additional["hisparse_ordered_plan"] = True
     if args.cpu_prefetch:
         additional["hisparse_cpu_prefetch"] = True
+    if getattr(args, "packed_sfa", False):
+        additional["hisparse_packed_sfa"] = True
     options = dict(
         model=str(args.model.resolve()),
         seed=args.seed,
@@ -606,7 +608,17 @@ def run(args):
     else:
         prompt_ids = [rng.choices(range(256, 32000), k=args.input_len) for _ in range(args.batch)]
     prompts = [TokensPrompt(prompt_token_ids=row) for row in prompt_ids]
-    excluded = ("command", "ordered", "cpu_prefetch", "output", "model", "prompts", "verify_copy", "profile_dir")
+    excluded = (
+        "command",
+        "ordered",
+        "cpu_prefetch",
+        "packed_sfa",
+        "output",
+        "model",
+        "prompts",
+        "verify_copy",
+        "profile_dir",
+    )
     workload = {k: v for k, v in vars(args).items() if k not in excluded}
     options = engine_options(args)
     audit_emissions = hasattr(args, "audit_accepted_drafts")
@@ -673,6 +685,7 @@ def run(args):
     report = dict(
         ordered=args.ordered,
         cpu_prefetch=args.cpu_prefetch,
+        packed_sfa=getattr(args, "packed_sfa", False),
         workload=workload,
         summary=summary,
         counters=counters,
@@ -725,6 +738,9 @@ def main():
     bench.add_argument("output", type=Path)
     bench.add_argument("--ordered", action="store_true")
     bench.add_argument("--cpu-prefetch", action="store_true", help="Enable CPU prefetch for ordered IndexShare groups")
+    bench.add_argument(
+        "--packed-sfa", action="store_true", help="Read BF16 KV directly with the PA_BSND_PACKED operator build"
+    )
     bench.add_argument("--verify-copy", action="store_true", help="Untimed TP1 current KV and bidirectional byte audit")
     bench.add_argument(
         "--audit-accepted-drafts",
@@ -764,6 +780,8 @@ def main():
             bench.error("--profile-dir requires TP1 and --in-process and is incompatible with --verify-copy")
         if args.cpu_prefetch and not args.ordered:
             bench.error("--cpu-prefetch requires --ordered")
+        if args.packed_sfa and not args.cpu_prefetch:
+            bench.error("--packed-sfa requires --cpu-prefetch")
         if args.verify_copy and (not args.ordered or args.tp != 1 or not 1 <= args.batch <= 4):
             bench.error("--verify-copy requires --ordered, TP1 and batch 1–4")
         warmup = 0 if args.verify_copy else args.warmup_steps
