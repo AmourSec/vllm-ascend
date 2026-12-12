@@ -336,8 +336,9 @@ python "$B" compare ord15.json s2a15.json --ordered-baseline
 
 ## 第三阶段
 
-本节记录第三阶段的初始实现。MTP 修复后的发送方式、回归与测试数据见
-[CPU 异步预取的分项对照](cpu_async.md)。
+本节记录第三阶段的初始实现。MTP 修复后的合包实验见
+[CPU 异步预取的分项对照](cpu_async.md)。当前映射路径按层打包、异步发送和独立消费，见
+[逐层预取的实现和 950DT 对照](cpu_pipeline.md)。
 
 分支 `br_wzj_stage3-hisparse-cpu-prefetch` 从 `6177594b9` 创建。
 参考 `cpu_cover` 的 `06644dd`，特别是 `kv-cpu-cover/host_copy` 的图内

@@ -1,5 +1,8 @@
 # 950DT 上的 HiSparse CPU 异步预取
 
+> 本文记录截至 `35e83bc2d` 的合包实验。后续版本改为逐层异步发送，见
+> [逐层预取的实现和 950DT 对照](cpu_pipeline.md)。
+
 基线为 `br_wzj_glm52-mtp-embedding` 的 `1aa6c4c95464f039a2291d957fe9cb53380ada10`。
 本次只改保序 Plan 使用原生映射描述符时的三层预取。开启方式仍是
 `hisparse_ordered_plan=True` 和 `hisparse_cpu_prefetch=True`。默认开关、MTP 权重、
