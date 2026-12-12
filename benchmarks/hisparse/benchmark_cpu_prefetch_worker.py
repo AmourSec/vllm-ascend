@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Measure grouped HiSparse CPU prefetch on one Ascend NPU with mapped Host memory.
+"""Measure HiSparse CPU prefetch on one Ascend NPU with mapped Host memory.
 
 Each JSON line reports one round of mailbox-to-completion latency in microseconds,
-including Host polling. Descriptor generation, validation and graph execution are
-outside the measurement. Rows count misses per follower, summed over 16 queries.
+including Host polling, for all three followers. The worker can publish one
+interleaved packet or separate per-layer packets. Descriptor generation and
+validation are untimed. Rows count misses per follower, summed over 16 queries.
 """
 
 import argparse
@@ -47,22 +48,27 @@ def _publish(storage, ticket, epoch):
             raise TimeoutError(f"Ticket {ticket} did not complete at epoch {epoch}")
 
 
-def _verify(packet, arena, source, counts):
-    if packet[32:40].view(torch.int64).item() != 1:
-        raise RuntimeError("Worker did not publish a successful ready word")
+def _verify(packets, arena, source, counts):
     ids = source[torch.arange(_TOPK) < counts[:, None]].long()
-    if ids.numel():
-        size = ids.numel() * _FOLLOWERS * _WIDTH
-        actual = packet[_HEADER : _HEADER + size].cpu().view(-1, _FOLLOWERS, _WIDTH)
-        if not torch.equal(actual, arena[:, ids].transpose(0, 1)):
-            raise RuntimeError(f"Incorrect grouped payload for {ids.numel()} rows per follower")
+    for i, packet in enumerate(packets):
+        if packet[32:40].view(torch.int64).item() != 1:
+            raise RuntimeError(f"Missing successful ready word for packet {i}")
+        if ids.numel():
+            layers = arena if len(packets) == 1 else arena[i : i + 1]
+            expected = layers[:, ids].transpose(0, 1)
+            actual = packet[_HEADER : _HEADER + expected.numel()].cpu().view(expected.shape)
+            if not torch.equal(actual, expected):
+                raise RuntimeError(f"Incorrect payload for packet {i}, {ids.numel()} rows per follower")
 
 
 def _benchmark(args, arena, binding, output):
     storage = binding.storage
     binding._jobs_for(_QUERIES)
     ticket = binding.ticket_ids[_QUERIES]
-    packet = storage.staging[0]
+    # Distinct views can alias one interleaved packet. Preserve follower order.
+    packets = list({p.data_ptr(): p for p in storage.staging}.values())
+    if len(storage.staging) != _FOLLOWERS or len(packets) not in (1, _FOLLOWERS):
+        raise RuntimeError("Expected one shared packet or one packet per follower")
     epoch = total_rows = 0
     for rows in args.rows:
         counts = rows // _QUERIES + (torch.arange(_QUERIES) < rows % _QUERIES).int()
@@ -70,7 +76,8 @@ def _benchmark(args, arena, binding, output):
         for trial in range(1, args.rounds + 1):
             # Generate fresh random Host indices ahead of the timed loop.
             sources = torch.randint(_CONTEXT, (args.iterations + _WARMUP, _QUERIES, _TOPK), dtype=torch.int32)
-            packet[:_HEADER].zero_()
+            for packet in packets:
+                packet[:_HEADER].zero_()
             torch.npu.synchronize()
             samples = []
             for i, source in enumerate(sources):
@@ -79,14 +86,15 @@ def _benchmark(args, arena, binding, output):
                 elapsed = _publish(storage, ticket, epoch)
                 total_rows += rows
                 if i == 0:
-                    _verify(packet, arena, source, counts)
+                    _verify(packets, arena, source, counts)
                 if i >= _WARMUP:
                     samples.append(elapsed)
             storage.worker.drain()
-            _verify(packet, arena, sources[-1], counts)
+            _verify(packets, arena, sources[-1], counts)
             if binding.stats() != [(epoch, total_rows, 0)] * _FOLLOWERS:
                 raise RuntimeError(f"Incomplete transfers at epoch {epoch}: {binding.stats()}")
             result = dict(
+                layout="grouped" if len(packets) == 1 else "layerwise",
                 rows=rows,
                 round=trial,
                 n=len(samples),
@@ -124,7 +132,7 @@ def main():
         storage = PrefetchStorage(torch.device("npu", device), _QUERIES, _TOPK, _WIDTH)
         if storage.native_control is None:
             storage.worker.close()
-            raise RuntimeError("Grouped worker benchmark requires native mapped Host descriptors")
+            raise RuntimeError("Worker benchmark requires native mapped Host descriptors")
         stack.callback(storage.native_control.close)
         stack.callback(torch.npu.synchronize)
         binding = CpuPrefetch(storage)

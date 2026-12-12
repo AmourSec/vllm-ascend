@@ -48,21 +48,16 @@ class PrefetchStorage:
             self.native_control = NativePrefetchControl(source_offset + rows * topk * 4)
         except NativeHostMappingUnavailable:
             self.native_control = None
-        if self.native_control is not None:
-            size = _HEADER + _FOLLOWERS * payload_bytes
-            shared = budget.packets[:size] if budget else torch.empty(size, dtype=torch.uint8, device=device)
-            shared[:_HEADER].zero_()
-            self.staging = [shared] * _FOLLOWERS
-        else:
-            size = _HEADER + payload_bytes
-            self.staging = (
-                list(budget.packets.split(size))
-                if budget
-                else [torch.empty(size, dtype=torch.uint8, device=device) for _ in range(_FOLLOWERS)]
-            )
-            for packet in self.staging:
-                packet[:_HEADER].zero_()
-        self.packed = torch.empty(size, device="cpu", pin_memory=True, dtype=torch.uint8)
+        # Each follower exposes its own ready word. The last packet retires
+        # the whole ticket, so the next reservation cannot overwrite an in-flight DMA.
+        size = _HEADER + payload_bytes
+        packets = budget.packets if budget else torch.empty(_FOLLOWERS * size, dtype=torch.uint8, device=device)
+        self.staging = list(packets.split(size))
+        for packet in self.staging:
+            packet[:_HEADER].zero_()
+        # Snapshot jobs are synchronous and can reuse a single Host packet.
+        packed_size = size if self.native_control is None else _FOLLOWERS * size
+        self.packed = torch.empty(packed_size, device="cpu", pin_memory=True, dtype=torch.uint8)
         if self.native_control is None:
             self.source = torch.empty((rows, topk), device="cpu", pin_memory=True, dtype=torch.int32)
             self.counts = torch.empty(rows, device="cpu", pin_memory=True, dtype=torch.int32)
@@ -102,8 +97,8 @@ class PrefetchStorage:
         )
         if cpu_accessible is None:
             # Before Core chooses the final Source layout, a potential TP
-            # importer could still get a private pool. Budget the larger
-            # snapshot transport on device without starting a CPU publisher.
+            # importer could still get a private pool. Budget three packets
+            # and snapshot descriptors without starting a CPU publisher.
             if owner.storage is None and not owner.budget:
                 device, rows, _, _ = geometry
                 packet = _HEADER + min(rows * topk, _MAX_PACKED_ROWS) * row_bytes
@@ -151,19 +146,21 @@ class CpuPrefetch:
         # stable callback payload, with no reference to a temporary view.
         if rows not in self.jobs:
             storage = self.storage
+            mapped = storage.native_control is not None
+            buffers = storage.packed.chunk(_FOLLOWERS) if mapped else [storage.packed] * _FOLLOWERS
             jobs = [
                 torch.classes._C_ascend.HiSparseCpuPrefetch(
                     host.view(torch.uint8),
                     storage.source[:rows],
                     storage.counts[:rows],
-                    storage.packed,
+                    packed,
                     packet,
-                    storage.native_control is not None,
+                    mapped,
                 )
-                for (_, host, _), packet in zip(self.layers, storage.staging)
+                for (_, host, _), packed, packet in zip(self.layers, buffers, storage.staging, strict=True)
             ]
-            if storage.native_control is not None:
-                ticket = storage.worker.add_grouped(*jobs)
+            if mapped:
+                ticket = storage.worker.add_pipelined(*jobs)
             else:
                 ticket = storage.worker.add(*jobs)
             self.jobs[rows] = jobs
@@ -220,7 +217,6 @@ class CpuPrefetch:
             destination,
             counts,
             totals=self.totals[layer] if self.totals is not None else None,
-            packet_layer=layer if storage.native_control is not None else None,
         )
 
     def stage(self, layer):
