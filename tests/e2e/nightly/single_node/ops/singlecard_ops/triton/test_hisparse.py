@@ -226,20 +226,19 @@ def test_gather_resident_rows_graph_replay(dtype, width, index_dtype, num_rows):
         graph.reset()
 
 
-@pytest.mark.parametrize("queries", [1, 3])
+@pytest.mark.parametrize("queries,gap,pad", [(1, 1, 0), (3, 1, 7), (16, 0, 0)])
 @pytest.mark.parametrize("capture", [False, True])
-def test_packed_kv_scatter_and_attention_gather_model_geometry(queries, capture):
-    """Check BF16 latent512/RoPE64, block128 and TopK2048 with shared-page gaps."""
+def test_packed_kv_scatter_and_attention_gather_model_geometry(queries, gap, pad, capture):
+    """Check BF16 latent512/RoPE64 with dense and interleaved pages and strided TopK rows."""
     block, width, latent_width, topk = 128, 576, 512, 2048
     pages = 3
-    backing = torch.full((pages, 2, block, width), -3, dtype=torch.bfloat16, device="npu")
-    cache = backing[:, 1]
+    backing = torch.full((pages, gap + 1, block, width), -3, dtype=torch.bfloat16, device="npu")
+    cache = backing[:, gap]
     values = torch.empty((4, width), dtype=torch.bfloat16, device="npu")
     slots = torch.tensor([0, -1, 128, 383], dtype=torch.int64, device="npu")
     valid = torch.empty(1, dtype=torch.int32, device="npu")
-    pattern = torch.tensor([-1, 0, 128, 383, pages * block], dtype=torch.int32)
-    ids = pattern.repeat((topk + pattern.numel() - 1) // pattern.numel())[:topk]
-    indices = ids.expand(queries, -1).contiguous().to("npu")
+    pattern = torch.tensor([-1, 0, 128, 383, pages * block, 128, 2**31 - 1], dtype=torch.int32)
+    indices = torch.zeros((queries, topk + pad), dtype=torch.int32, device="npu")[:, :topk]
     latent = torch.empty((queries, topk, 1, latent_width), dtype=torch.bfloat16, device="npu")
     rope = torch.empty((queries, topk, 1, width - latent_width), dtype=torch.bfloat16, device="npu")
 
@@ -249,6 +248,8 @@ def test_packed_kv_scatter_and_attention_gather_model_geometry(queries, capture)
 
     def check(run):
         for count in (2, 4):
+            ids = pattern[(torch.arange(queries * topk).view(queries, topk) + count) % pattern.numel()]
+            indices.copy_(ids)
             payload = ((torch.arange(4 * width).view(4, width) + count) % 97).to(torch.bfloat16)
             values.copy_(payload)
             valid.fill_(count)
@@ -258,16 +259,12 @@ def test_packed_kv_scatter_and_attention_gather_model_geometry(queries, capture)
             expected = torch.full(backing.shape, -3, dtype=torch.bfloat16)
             for token, slot in enumerate((0, -1, 128, 383)):
                 if token < count and slot >= 0:
-                    expected[slot // block, 1, slot % block] = payload[token]
+                    expected[slot // block, gap, slot % block] = payload[token]
             torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
-            selected = expected[:, 1].reshape(-1, width)[ids.clamp(0, pages * block - 1).long()]
+            selected = expected[:, gap].reshape(-1, width)[ids.clamp(0, pages * block - 1).long()]
             selected[(ids < 0) | (ids >= pages * block)] = 0
-            torch.testing.assert_close(
-                latent.cpu(), selected[:, :latent_width].expand(queries, -1, -1).unsqueeze(2), rtol=0, atol=0
-            )
-            torch.testing.assert_close(
-                rope.cpu(), selected[:, latent_width:].expand(queries, -1, -1).unsqueeze(2), rtol=0, atol=0
-            )
+            torch.testing.assert_close(latent.cpu(), selected[..., :latent_width].unsqueeze(2), rtol=0, atol=0)
+            torch.testing.assert_close(rope.cpu(), selected[..., latent_width:].unsqueeze(2), rtol=0, atol=0)
 
     valid.fill_(0)
     values.zero_()

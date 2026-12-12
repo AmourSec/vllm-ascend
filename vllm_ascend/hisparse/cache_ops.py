@@ -22,6 +22,7 @@ from vllm_ascend.ops.triton.hisparse import (
     invalidate_written_slots_batched,
     invalidate_written_slots_sorted,
     pack_attention_rows_kernel,
+    pack_attention_rows_tiled_kernel,
     pack_written_slot_keys,
     scatter_packed_kv_kernel,
 )
@@ -576,6 +577,31 @@ def pack_attention_rows(packed_cache, physical_topk, selected_latent_out, select
         width - latent_dim
     ):
         raise ValueError("HiSparse attention staging shapes do not match the selected rows")
+    # Use the same BF16 decode tiling for dense and interleaved pages. The
+    # tiled kernel addresses the index matrix with signed 32-bit offsets.
+    if (
+        0 < rows <= 32
+        and topk == 2048
+        and width == 576
+        and latent_dim == 512
+        and packed_cache.size(1) == 128
+        and packed_cache.dtype == torch.bfloat16
+        and 0 < physical_topk.stride(0) <= (2**31 - 1) // rows
+        and is_950()
+    ):
+        tile = 32
+        pack_attention_rows_tiled_kernel[(rows * topk // tile,)](
+            packed_cache,
+            physical_topk,
+            selected_latent_out,
+            selected_rope_out,
+            CACHE_ROWS=packed_cache.size(0) * packed_cache.size(1),
+            CACHE_STRIDE=packed_cache.stride(0),
+            INDEX_STRIDE=physical_topk.stride(0),
+            TILE=tile,
+            multibuffer=False,
+        )
+        return
     if rows:
         pack_attention_rows_kernel[(rows, topk)](
             packed_cache,

@@ -287,6 +287,35 @@ def invalidate_written_slots_sorted(
 
 
 @triton.jit
+def pack_attention_rows_tiled_kernel(
+    cache,
+    indices,
+    latent,
+    rope,
+    CACHE_ROWS: tl.constexpr,
+    CACHE_STRIDE: tl.constexpr,
+    INDEX_STRIDE: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    # One tile stays within one TopK row. Split the two dense output planes
+    # directly so the 576-element input never needs a 1024-element mask.
+    out = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    physical = tl.load(indices + (out // 2048) * INDEX_STRIDE + out % 2048)
+    valid = (physical >= 0) & (physical < CACHE_ROWS)
+    safe = tl.where(valid, physical, 0).to(tl.int64)
+    if CACHE_STRIDE == 128 * 576:
+        base = safe * 576
+    else:
+        base = safe // 128 * CACHE_STRIDE + safe % 128 * 576
+    i = tl.arange(0, 512)
+    r = tl.arange(0, 64)
+    a = tl.load(cache + base[:, None] + i[None, :])
+    b = tl.load(cache + base[:, None] + 512 + r[None, :])
+    tl.store(latent + out[:, None] * 512 + i[None, :], tl.where(valid[:, None], a, 0.0))
+    tl.store(rope + out[:, None] * 64 + r[None, :], tl.where(valid[:, None], b, 0.0))
+
+
+@triton.jit
 def pack_attention_rows_kernel(
     cache,
     indices,
