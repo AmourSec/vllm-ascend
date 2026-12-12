@@ -1136,13 +1136,13 @@ class TestOrderedPrefetchDispatch(TestCase):
         for mapped in (True, False):
             with self.subTest(mapped=mapped):
                 worker = Mock()
-                register = worker.add_grouped if mapped else worker.add
+                register = worker.add_pipelined if mapped else worker.add
                 register.side_effect = [RuntimeError("registration failed"), 17]
                 storage = NS(
                     native_control=object() if mapped else None,
                     source=torch.empty(2, 8, dtype=torch.int32),
                     counts=torch.empty(2, dtype=torch.int32),
-                    packed=object(),
+                    packed=torch.empty(3 * 128 if mapped else 128, dtype=torch.uint8),
                     staging=[object()] * 3,
                     worker=worker,
                 )
@@ -1159,6 +1159,10 @@ class TestOrderedPrefetchDispatch(TestCase):
                     self.assertEqual(binding.ticket_ids, {2: 17})
                     self.assertEqual(tuple(binding.jobs[2]), register.call_args.args)
                     self.assertEqual((factory.call_count, register.call_count), (6, 2))
+                    buffers = [call.args[3] for call in factory.call_args_list[-3:]]
+                    self.assertEqual([buf.numel() for buf in buffers], [128] * 3)
+                    offsets = [buf.data_ptr() - storage.packed.data_ptr() for buf in buffers]
+                    self.assertEqual(offsets, [0, 128, 256] if mapped else [0, 0, 0])
 
     def test_profile_defers_transport_until_the_source_mapping_is_known(self):
         from vllm_ascend.hisparse import backend
@@ -1242,12 +1246,12 @@ class TestOrderedPrefetchDispatch(TestCase):
                 self.assertIs(storage.control, budget.control)
                 self.assertEqual(storage.control.tolist(), [0, 0, 0])
                 offsets = [packet.data_ptr() - budget.packets.data_ptr() for packet in storage.staging]
-                self.assertEqual(offsets, [0, 0, 0] if mapped else [0, packet_bytes, 2 * packet_bytes])
+                self.assertEqual(offsets, [0, packet_bytes, 2 * packet_bytes])
+                self.assertTrue(all(packet.numel() == packet_bytes for packet in storage.staging))
+                self.assertEqual(storage.packed.numel(), (3 if mapped else 1) * packet_bytes)
                 if mapped:
-                    self.assertEqual(storage.staging[0].numel(), 64 + 3 * rows * topk * width)
                     self.assertIsNone(storage.saved_source)
                 else:
-                    self.assertTrue(all(packet.numel() == packet_bytes for packet in storage.staging))
                     self.assertIs(storage.saved_source, budget.source)
                     self.assertIs(storage.saved_counts, budget.counts)
 

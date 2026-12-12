@@ -221,9 +221,10 @@ class PrefetchWorker final : public torch::CustomClassHolder {
     using Job = c10::intrusive_ptr<CpuPrefetch>;
     using Batch = std::array<Job, 3>;
     using WeakJob = c10::weak_intrusive_ptr<CpuPrefetch>;
+    enum class Transfer { Serial, Grouped, Pipelined };
     struct Registration {
         std::array<WeakJob, 3> jobs;
-        bool grouped;
+        Transfer transfer;
     };
     using DriverCopy = int (*)(uint64_t, size_t, uint64_t, size_t);
     const at::Tensor mailbox_;
@@ -336,12 +337,13 @@ class PrefetchWorker final : public torch::CustomClassHolder {
 
     // Partition the compact stream by ordinal, including when one query
     // accounts for almost all misses. Only the polling thread submits DMA.
-    static bool gather_range(const Batch& batch, size_t begin, size_t end) noexcept
+    static bool gather_range(const Job* jobs, size_t layers, size_t begin, size_t end) noexcept
     {
-        const auto& first = *batch[0];
-        const size_t host_rows = std::min({first.host_rows_, batch[1]->host_rows_, batch[2]->host_rows_});
+        const auto& first = *jobs[0];
+        size_t host_rows = first.host_rows_;
+        for (size_t i = 1; i < layers; ++i) host_rows = std::min(host_rows, jobs[i]->host_rows_);
         const size_t width = first.bytes_;
-        auto* dest = first.header_ + CpuPrefetch::HEADER + begin * batch.size() * width;
+        auto* dest = first.header_ + CpuPrefetch::HEADER + begin * layers * width;
         size_t left = end - begin;
         for (size_t row = 0; left && row < first.queries_; ++row) {
             const size_t count = first.sizes_[row];
@@ -355,8 +357,8 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 const size_t index = ids[col];
                 if (index >= host_rows) return false;
                 const size_t offset = index * width;
-                for (const auto& job : batch) {
-                    std::memcpy(dest, job->cache_ + offset, width);
+                for (size_t i = 0; i < layers; ++i) {
+                    std::memcpy(dest, jobs[i]->cache_ + offset, width);
                     dest += width;
                 }
             }
@@ -373,7 +375,8 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         std::array<std::thread, LANES - 1> helpers_;
         std::mutex mutex_;
         std::condition_variable work_, done_;
-        const Batch* batch_{};
+        const Job* jobs_{};
+        size_t layers_{};
         size_t rows_{}, generation_{}, pending_{};
         bool stop_{false}, valid_{true};
 
@@ -386,7 +389,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 if (stop_) return;
                 seen = generation_;
                 lock.unlock();
-                const bool ok = gather_range(*batch_, rows_ * lane / LANES, rows_ * (lane + 1) / LANES);
+                const bool ok = gather_range(jobs_, layers_, rows_ * lane / LANES, rows_ * (lane + 1) / LANES);
                 lock.lock();
                 valid_ &= ok;
                 if (!--pending_) done_.notify_one();
@@ -415,58 +418,72 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 if (thread.joinable()) thread.join();
         }
 
-        bool gather(const Batch& batch, size_t rows) noexcept
+        bool gather(const Job* jobs, size_t layers, size_t rows) noexcept
         {
-            if (rows < 2048 || !helpers_[0].joinable()) return gather_range(batch, 0, rows);
+            if (rows < 2048 || !helpers_[0].joinable()) return gather_range(jobs, layers, 0, rows);
             std::unique_lock<std::mutex> lock(mutex_);
-            batch_ = &batch;
+            jobs_ = jobs;
+            layers_ = layers;
             rows_ = rows;
             pending_ = helpers_.size();
             valid_ = true;
             ++generation_;
             lock.unlock();
             work_.notify_all();
-            const bool ok = gather_range(batch, 0, rows / LANES);
+            const bool ok = gather_range(jobs, layers, 0, rows / LANES);
             lock.lock();
             done_.wait(lock, [&] { return pending_ == 0; });
-            batch_ = nullptr;
+            jobs_ = nullptr;
             return ok && valid_;
         }
     } gather_pool_;
 
-    bool write_grouped_rows(const Batch& batch, size_t& used) noexcept
+    static bool count_rows(const CpuPrefetch& first, size_t capacity, size_t& used) noexcept
     {
-        const auto& first = *batch[0];
-        const size_t capacity = first.capacity_ / batch.size();
-        // Reject impossible packets before touching any KV bytes.
         for (size_t row = 0; row < first.queries_; ++row) {
             const size_t count = first.sizes_[row];
             if (count > first.topk_ || count > capacity - used) return false;
             used += count;
         }
-        if (!used) return true;
-        if (!gather_pool_.gather(batch, used)) return false;
-        const size_t bytes = used * batch.size() * first.bytes_;
+        return true;
+    }
+
+    bool enqueue_payload(const Job* jobs, size_t layers, size_t rows) noexcept
+    {
+        if (!rows) return true;
+        if (!gather_pool_.gather(jobs, layers, rows)) return false;
+        const auto& first = *jobs[0];
+        const size_t bytes = rows * layers * first.bytes_;
         auto* dst = reinterpret_cast<void*>(first.destination_ + CpuPrefetch::HEADER);
         return aclrtMemcpyAsync(dst, bytes, first.header_ + CpuPrefetch::HEADER, bytes,
                                 ACL_MEMCPY_HOST_TO_DEVICE, worker_stream_) == ACL_SUCCESS;
     }
 
-    void complete_grouped(const Batch& batch) noexcept
+    void complete_mapped(const Batch& batch, Transfer transfer) noexcept
     {
-        size_t used = 0;
-        const bool success = write_grouped_rows(batch, used);
-        // Order the ready word after the payload on the worker's private
-        // stream. The graph never waits here: it can still take the MTE path.
-        // Drain even on rejection before reusing the pinned packet or retiring
-        // the ticket. An ambiguous publication must never be retried.
-        auto rc = ops_.write(batch[0]->ready_address(), success ? 1 : 2, 0, worker_stream_);
-        if (rc == ACL_SUCCESS) rc = aclrtSynchronizeStream(worker_stream_);
-        if (rc != ACL_SUCCESS) fail_closed("grouped payload or ready publication", rc);
-        for (const auto& job : batch) {
-            job->calls_.fetch_add(1, std::memory_order_relaxed);
-            if (!success) job->fallbacks_.fetch_add(1, std::memory_order_relaxed);
-            else if (used) job->rows_.fetch_add(used, std::memory_order_relaxed);
+        // Legacy grouped registrations interleave three layers in one packet.
+        // Pipelined jobs have disjoint pinned and device packets of equal size.
+        const size_t layers = transfer == Transfer::Pipelined ? 1 : batch.size();
+        size_t rows = 0;
+        const bool valid = count_rows(*batch[0], batch[0]->capacity_ / layers, rows);
+        std::array<bool, 3> success{};
+        for (size_t i = 0; i < batch.size(); i += layers) {
+            // Queue ready immediately behind this payload. While the device
+            // copies it, the CPU gathers the next layer into a different slice.
+            const bool ok = valid && enqueue_payload(batch.data() + i, layers, rows);
+            std::fill_n(success.begin() + i, layers, ok);
+            auto rc = ops_.write(batch[i]->ready_address(), ok ? 1 : 2, 0, worker_stream_);
+            if (rc != ACL_SUCCESS) fail_closed("mapped ready publication", rc);
+        }
+        // The final ready retires all earlier writes on the same stream.
+        // Drain once before reusing Host storage, even after a rejected copy.
+        auto rc = aclrtSynchronizeStream(worker_stream_);
+        if (rc != ACL_SUCCESS) fail_closed("mapped prefetch completion", rc);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            auto& job = *batch[i];
+            job.calls_.fetch_add(1, std::memory_order_relaxed);
+            if (!success[i]) job.fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            else if (rows) job.rows_.fetch_add(rows, std::memory_order_relaxed);
         }
     }
 
@@ -507,12 +524,12 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 continue;
             }
             Batch batch;
-            bool grouped;
+            Transfer transfer;
             {
                 std::lock_guard<std::mutex> guard(lock_);
                 if (id < 1 || static_cast<uint64_t>(id) > jobs_.size()) fail_closed("unknown mailbox ID", id);
                 const auto& registered = jobs_[id - 1];
-                grouped = registered.grouped;
+                transfer = registered.transfer;
                 for (size_t i = 0; i < batch.size(); ++i) {
                     batch[i] = registered.jobs[i].lock();
                     if (!batch[i]) fail_closed("expired HiSparse group binding", id);
@@ -524,8 +541,8 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 valid = read_snapshot(batch);
                 if (!valid) snapshot_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             }
-            if (grouped) {
-                complete_grouped(batch);
+            if (transfer != Transfer::Serial) {
+                complete_mapped(batch, transfer);
             } else {
                 for (auto& job : batch) complete(*job, valid, epoch_mode);
             }
@@ -654,11 +671,11 @@ public:
     }
 
 private:
-    int64_t register_batch(const Batch& batch, bool grouped)
+    int64_t register_batch(const Batch& batch, Transfer transfer)
     {
         std::lock_guard<std::mutex> guard(lock_);
         TORCH_CHECK(!stopping_.load(std::memory_order_acquire), "HiSparse prefetch worker is closed");
-        TORCH_CHECK(!grouped || cpu_mapped_, "Grouped HiSparse transfer requires mapped descriptors");
+        TORCH_CHECK(transfer == Transfer::Serial || cpu_mapped_, "Asynchronous HiSparse jobs need mapped descriptors");
         TORCH_CHECK(!cpu_mapped_ || descriptor_mode_.load(std::memory_order_relaxed) == DescriptorMode::Mapped,
                     "Configure the MemFabric control region before registering jobs");
         for (size_t i = 0; i < batch.size(); ++i) {
@@ -666,7 +683,7 @@ private:
             TORCH_CHECK(j && j->staging_.device().index() == device_ && j->destination_ % 32 == 0,
                         "HiSparse follower staging must be 32-byte aligned on the worker NPU");
             TORCH_CHECK(j->cpu_mapped_ == cpu_mapped_, "HiSparse job and worker descriptor modes must match");
-            if (grouped) {
+            if (transfer != Transfer::Serial) {
                 TORCH_CHECK(!overlaps(j->packed_, j->host_) && !overlaps(j->packed_, mailbox_) &&
                             !overlaps(j->packed_, j->source_) && !overlaps(j->packed_, j->counts_),
                             "HiSparse gather output must not alias its inputs or mailbox");
@@ -681,7 +698,13 @@ private:
             }
             for (size_t k = 0; k < i; ++k) {
                 const auto& b = batch[k];
-                if (grouped) {
+                if (transfer == Transfer::Pipelined) {
+                    TORCH_CHECK(b->bytes_ == j->bytes_ && b->capacity_ == j->capacity_ &&
+                                !overlaps(b->packed_, j->packed_) && !overlaps(b->packed_, j->host_) &&
+                                !overlaps(j->packed_, b->host_),
+                                "Pipelined HiSparse jobs require disjoint source packets and matching geometry");
+                }
+                if (transfer == Transfer::Grouped) {
                     TORCH_CHECK(b.get() != j.get() && b->bytes_ == j->bytes_ &&
                                 b->destination_ == j->destination_ && b->header_ == j->header_ &&
                                 b->staging_.numel() == j->staging_.numel() &&
@@ -695,19 +718,24 @@ private:
             }
         }
         TORCH_CHECK(jobs_.size() < UINT32_MAX, "HiSparse prefetch binding IDs exhausted");
-        jobs_.push_back({{WeakJob(batch[0]), WeakJob(batch[1]), WeakJob(batch[2])}, grouped});
+        jobs_.push_back({{WeakJob(batch[0]), WeakJob(batch[1]), WeakJob(batch[2])}, transfer});
         return static_cast<int64_t>(jobs_.size());
     }
 
 public:
     int64_t add(Job first, Job second, Job third)
     {
-        return register_batch({std::move(first), std::move(second), std::move(third)}, false);
+        return register_batch({std::move(first), std::move(second), std::move(third)}, Transfer::Serial);
     }
 
     int64_t add_grouped(Job first, Job second, Job third)
     {
-        return register_batch({std::move(first), std::move(second), std::move(third)}, true);
+        return register_batch({std::move(first), std::move(second), std::move(third)}, Transfer::Grouped);
+    }
+
+    int64_t add_pipelined(Job first, Job second, Job third)
+    {
+        return register_batch({std::move(first), std::move(second), std::move(third)}, Transfer::Pipelined);
     }
 
     std::vector<int64_t> stats() const { return {groups_.load(), recoveries_.load()}; }

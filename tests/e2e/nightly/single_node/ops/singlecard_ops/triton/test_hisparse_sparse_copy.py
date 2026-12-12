@@ -332,7 +332,10 @@ def test_snapshot_worker_staged_and_fallback_refills_with_changed_descriptors(tr
             with torch.npu.graph(graph):
                 forward()
             graphs.append(graph)
-        for n, staged in ((1, True), (31, False), (9, True)):
+        cases = [(1, True, (1, 1, 1)), (31, False, (1, 1, 1)), (9, True, (1, 1, 1))]
+        if transport == "mapped":
+            cases.extend([(7, True, (1, 0, 2)), (17, True, (2, 1, 1))])
+        for n, active, completion in cases:
             source = torch.randperm(512, generator=gen, dtype=torch.int32)[: n + 1]
             dest = torch.randperm(512, generator=gen, dtype=torch.int32)[: n + 1]
             src[0, :n].copy_(source[:n])
@@ -348,17 +351,23 @@ def test_snapshot_worker_staged_and_fallback_refills_with_changed_descriptors(tr
             # Mutating Host after an acknowledged, complete gather distinguishes
             # staged data from accidental MTE reads. Inactive groups must use Host.
             expected = torch.full(slab.shape, 193, dtype=torch.uint8)
-            if not staged:
+            if not active:
                 storage.control[1].zero_()
-            for i in range(3):
+            for i, flag in enumerate(completion):
+                # Force a partial arrival only after the worker has drained.
+                ready = storage.staging[i][32:40].view(torch.int64)
+                assert ready.item() == 1
+                if flag != 1:
+                    ready.fill_(flag)
                 payload = arena[i, source.long()].clone()
                 changed = payload.bitwise_xor(0xA5)
                 arena[i, source.long()] = changed
-                expected[dest.long() // block, i, dest.long() % block] = payload if staged else changed
+                expected[dest.long() // block, i, dest.long() % block] = payload if active and flag == 1 else changed
             graphs[1].replay()
             torch.npu.synchronize()
             torch.testing.assert_close(slab.cpu(), expected, rtol=0, atol=0)
-            for a, b in zip(before, binding.consumption()):
+            for a, b, flag in zip(before, binding.consumption(), completion, strict=True):
+                staged = active and flag == 1
                 assert tuple(y - x for x, y in zip(a, b)) == (1, n + 1 if staged else 0, 0 if staged else n + 1)
     finally:
         torch.npu.synchronize()
@@ -440,7 +449,7 @@ def test_shared_packet_scatter_replays_each_layer_and_falls_back_on_partial_ordi
         mapping.close()
 
 
-def test_two_prefetch_bindings_reuse_one_packet_across_single_and_multirow_replays():
+def test_two_prefetch_bindings_reuse_packets_across_single_and_multirow_replays():
     from importlib import import_module
 
     from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch, PrefetchStorage
@@ -454,7 +463,7 @@ def test_two_prefetch_bindings_reuse_one_packet_across_single_and_multirow_repla
     storage = PrefetchStorage(slab.device, 2, topk, width)
     if storage.native_control is None:
         storage.worker.close()
-        pytest.skip("This test requires native mapped Host control and a shared three-layer packet.")
+        pytest.skip("This test requires native mapped Host control.")
     arena = allocate_mapped_host((2, 3, 2 * block, width), torch.uint8, memfabric=True)
     mapping = arena._hisparse_registration
     bindings = [CpuPrefetch(storage, measure=True) for _ in range(2)]
@@ -463,7 +472,10 @@ def test_two_prefetch_bindings_reuse_one_packet_across_single_and_multirow_repla
     hot_ids = (torch.tensor([128, 5, 3]), torch.tensor([2, 129, 6]))
     try:
         arena.random_(0, 256, generator=torch.Generator().manual_seed(73))
-        assert len({packet.data_ptr() for packet in storage.staging}) == 1
+        size = 64 + 2 * topk * width
+        assert len({packet.data_ptr() for packet in storage.staging}) == 3
+        assert all(packet.shape == (size,) for packet in storage.staging)
+        assert storage.packed.shape == (3 * size,) and storage.packed.is_pinned()
 
         def consume(binding):
             for layer in range(3):
@@ -519,21 +531,29 @@ def test_two_prefetch_bindings_reuse_one_packet_across_single_and_multirow_repla
         reserve_prefetch_mapped(a_src, a_counts, packets, control, held.data_ptr(), counts_dva, source_dva, ticket)
         held[1:].copy_(control[1:])
         check_consumer(0, False)
+        # Completion of the first two layers cannot retire the ticket.
+        ready = [packet[32:40].view(torch.int64) for packet in packets]
+        ready[0].fill_(1)
+        ready[1].fill_(2)
         second.start(*inputs[1])
         torch.npu.synchronize()
         message = (1 << 32) | ticket
         assert control.cpu().tolist()[:2] == [message, 0]
+        assert [word.item() for word in ready] == [1, 2, 0]
         assert storage.mailbox.item() == 0
         assert ticket != second.ticket_ids[2]
 
         # Release the original leader signal while the second group is busy.
-        # Its AIVs will see the first group's ready packet and must use Host.
+        # Its AIVs will see the first group's ready packets and must use Host.
+        ready[0].zero_()
+        ready[1].zero_()
         sparse_copy(mapping, arena[0, 0], slab[:, 0], a_src, a_dst, a_counts, signal=(held, mailbox_dva))
         torch.npu.synchronize()
         storage.worker.drain()
-        assert packets[0][32:40].view(torch.int64).item() == 1
-        expected_packet = torch.stack([arena[0, layer, source_ids[0]] for layer in range(3)], dim=1).flatten()
-        torch.testing.assert_close(packets[0][64 : 64 + expected_packet.numel()].cpu(), expected_packet)
+        assert [word.item() for word in ready] == [1, 1, 1]
+        for layer, packet in enumerate(packets):
+            expected_packet = arena[0, layer, source_ids[0]].flatten()
+            torch.testing.assert_close(packet[64 : 64 + expected_packet.numel()].cpu(), expected_packet)
         check_consumer(1, False)
         assert first.stats() == [(1, 3, 0)] * 3
         assert second.stats() == [(0, 0, 0)] * 3
@@ -557,8 +577,9 @@ def test_two_prefetch_bindings_reuse_one_packet_across_single_and_multirow_repla
 
 
 @pytest.mark.parametrize("width", [656, 1152])
-def test_grouped_prefetch_reuses_packet_after_empty_and_rejected_transfers(width):
-    """Read the actual packet, even when fast graph replay would choose the Host fallback."""
+@pytest.mark.parametrize("pipelined", [False, True], ids=["grouped", "pipelined"])
+def test_mapped_prefetch_reuses_packets_after_empty_and_rejected_transfers(width, pipelined):
+    """Read the actual packets, even when fast graph replay would choose the Host fallback."""
     from importlib import import_module
 
     from vllm_ascend.hisparse.cpu_prefetch import PrefetchStorage
@@ -567,7 +588,7 @@ def test_grouped_prefetch_reuses_packet_after_empty_and_rejected_transfers(width
 
     bootstrap_custom_op_env()
     import_module("vllm_ascend.vllm_ascend_C")
-    rows, topk, host_rows = 9, 2048, 4096
+    rows, topk, host_rows, capacity = 9, 2048, 4096, 16384
     source = torch.empty((rows, topk), dtype=torch.int32, device="npu")
     counts = torch.empty(rows, dtype=torch.int32, device="npu")
     storage = PrefetchStorage(source.device, rows, topk, width)
@@ -576,42 +597,49 @@ def test_grouped_prefetch_reuses_packet_after_empty_and_rejected_transfers(width
         pytest.skip("Requires native mapped Host descriptors.")
     try:
         rng = torch.Generator().manual_seed(43)
-        hosts = torch.randint(256, (3, host_rows, width), dtype=torch.uint8, generator=rng)
-        packet = storage.staging[0]
+        hosts = list(torch.randint(256, (3, host_rows, width), dtype=torch.uint8, generator=rng))
+        hosts[1] = hosts[1][:-1]  # The last source ID is invalid for this layer alone.
+        if pipelined:
+            packets = storage.staging
+            packed = storage.packed.chunk(3)
+        else:
+            size = 64 + 3 * capacity * width
+            packets = [torch.zeros(size, dtype=torch.uint8, device=source.device)] * 3
+            packed = [storage.packed[:size]] * 3
         jobs = [
-            torch.classes._C_ascend.HiSparseCpuPrefetch(
-                host, storage.source, storage.counts, storage.packed, packet, True
-            )
-            for host in hosts
+            torch.classes._C_ascend.HiSparseCpuPrefetch(host, storage.source, storage.counts, buf, packet, True)
+            for host, buf, packet in zip(hosts, packed, packets, strict=True)
         ]
-        ticket = storage.worker.add_grouped(*jobs)
-        moved = failures = 0
-        # Cross the capacity boundary by one row. Change every live source on
-        # reuse, including the final successful packet after a bad last index.
-        cases = [(1, False), (16384, False), (16385, False), (0, False), (2049, False), (2049, True), (16384, False)]
-        for step, (size, invalid) in enumerate(cases, start=1):
-            ids = torch.randint(host_rows, (rows, topk), dtype=torch.int32, generator=rng)
+        ticket = storage.worker.add_pipelined(*jobs) if pipelined else storage.worker.add_grouped(*jobs)
+        moved, failures = [0] * 3, [0] * 3
+        # Cross the parallel gather threshold and the packet capacity. Inject
+        # a bad final ID on both sides of the threshold, then reuse the buffers.
+        cases = [(n, None) for n in (1, 2047, 2048, 2049, capacity, capacity + 1, 0)]
+        cases.extend([(2047, host_rows - 1), (2049, host_rows - 1), (2049, host_rows), (capacity, None)])
+        for step, (size, last_id) in enumerate(cases, start=1):
+            ids = torch.randint(host_rows - 1, (rows, topk), dtype=torch.int32, generator=rng)
             lengths = torch.full((rows,), size // rows, dtype=torch.int32)
             lengths[: size % rows] += 1
-            if invalid:
-                ids[-1, lengths[-1] - 1] = host_rows
+            if last_id is not None:
+                ids[-1, lengths[-1] - 1] = last_id
             source.copy_(ids)
             counts.copy_(lengths)
-            reserve_prefetch_mapped(source, counts, storage.staging, storage.control, *storage.mapped_dvas, ticket)
+            reserve_prefetch_mapped(source, counts, packets, storage.control, *storage.mapped_dvas, ticket)
             torch.npu.synchronize()
             storage.worker.drain()
             assert storage.mailbox.item() == (step << 32) | ticket
-            rejected = size > 16384 or invalid
-            assert packet[32:40].view(torch.int64).item() == (2 if rejected else 1)
-            if rejected:
-                failures += 1
-            elif size:
-                moved += size
-                live = ids[torch.arange(topk) < lengths[:, None]].long()
-                expected = hosts[:, live].transpose(0, 1)
-                actual = packet[64:].view(-1, 3, width)[:size].cpu()
-                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            assert [tuple(job.stats()) for job in jobs] == [(step, moved, failures)] * 3
+            live = ids[torch.arange(topk) < lengths[:, None]].long()
+            for i, packet in enumerate(packets):
+                rejected = size > capacity or (last_id is not None and (not pipelined or last_id >= len(hosts[i])))
+                assert packet[32:40].view(torch.int64).item() == (2 if rejected else 1)
+                if rejected:
+                    failures[i] += 1
+                elif size:
+                    moved[i] += size
+                    payload = packet[64:].view(-1, width)
+                    layer = payload if pipelined else payload[i::3]
+                    torch.testing.assert_close(layer[:size].cpu(), hosts[i][live], rtol=0, atol=0)
+                assert tuple(jobs[i].stats()) == (step, moved[i], failures[i])
     finally:
         torch.npu.synchronize()
         storage.native_control.close()

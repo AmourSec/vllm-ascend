@@ -2928,6 +2928,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         .def("close", &vllm_ascend::hisparse::PrefetchWorker::close)
         .def("add", &vllm_ascend::hisparse::PrefetchWorker::add)
         .def("add_grouped", &vllm_ascend::hisparse::PrefetchWorker::add_grouped)
+        .def("add_pipelined", &vllm_ascend::hisparse::PrefetchWorker::add_pipelined)
         .def("stats", &vllm_ascend::hisparse::PrefetchWorker::stats)
         .def("snapshot_stats", &vllm_ascend::hisparse::PrefetchWorker::snapshot_stats);
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
