@@ -6,7 +6,7 @@ Run `python benchmarks/hisparse/benchmark_cpu_prefetch.py --device 0`.
 Each window starts with prepared miss descriptors and runs one or more BF16
 projections per layer. All modes refill the leader with MTE. The three followers use
 either MTE or the production CPU worker and HBM scatter. In CPU overlap mode
-each follower selects its KV source and starts refill alongside its projection.
+each follower queues a payload wait and HBM scatter alongside its projection.
 The compute stream joins the refill before proceeding to the next layer.
 Serial modes complete all four refills before the first projection. JSON Lines
 reports microseconds per window, CPU transfers, and the rows actually served

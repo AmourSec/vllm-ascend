@@ -12,18 +12,17 @@ from vllm.logger import logger
 
 from vllm_ascend.hisparse.host_pool import NativeHostMappingUnavailable, NativePrefetchControl
 from vllm_ascend.ops.triton.hisparse_plan import reserve_prefetch, reserve_prefetch_mapped
-from vllm_ascend.ops.triton.hisparse_sparse_copy import scatter_opportunistic
+from vllm_ascend.ops.triton.hisparse_sparse_copy import scatter_required
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
 
 _FOLLOWERS = 3
 _HEADER = 64
-_MAX_PACKED_ROWS = 16384
 
 
 def _packet_size(rows, topk, row_bytes):
     # Each slice must start at an address suitable for DMA and the ready word,
     # including an odd number of compact C8 rows (656 bytes each).
-    payload = min(rows * topk, _MAX_PACKED_ROWS) * row_bytes
+    payload = rows * topk * row_bytes
     return _HEADER + (payload + 63) // 64 * 64
 
 
@@ -58,6 +57,8 @@ class PrefetchStorage:
         self.stream = torch.npu.Stream(device=device)
         self.control = budget.control.zero_() if budget else torch.zeros(3, dtype=torch.int64, device=device)
         self.saved_source = self.saved_counts = None
+        # Host-side launch invariant, separate from device completion on replay.
+        self.publishing = False
         # Isolate the mailbox and align the descriptor vectors. Device stores
         # use the explicitly registered DVA, even on systems where HVA == DVA.
         source_offset = (64 + rows * 4 + 63) // 64 * 64
@@ -72,6 +73,9 @@ class PrefetchStorage:
         self.staging = list(packets.split(size))
         for packet in self.staging:
             packet[:_HEADER].zero_()
+        # No preceding ticket on the first reservation. Later reservations
+        # wait for this same word, even across bindings and graph replays.
+        self.staging[-1][32:40].view(torch.int64).fill_(1)
         # Snapshot jobs are synchronous and can reuse a single Host packet.
         packed_size = size if self.native_control is None else _FOLLOWERS * size
         self.packed = torch.empty(packed_size, device="cpu", pin_memory=True, dtype=torch.uint8)
@@ -177,16 +181,21 @@ class CpuPrefetch:
                 )
                 for (_, host, _), packed, packet in zip(self.layers, buffers, storage.staging, strict=True)
             ]
-            if mapped:
-                ticket = storage.worker.add_pipelined(*jobs)
-            else:
-                ticket = storage.worker.add(*jobs)
+            ticket = storage.worker.add_required(*jobs)
             self.jobs[rows] = jobs
             self.ticket_ids[rows] = ticket
 
     def _prepare_step(self, source, destination, counts):
+        if self.storage.publishing:
+            # A launch failed between clearing ready words and publishing
+            # the ticket. No worker can satisfy a wait on that reservation.
+            raise RuntimeError("HiSparse prefetch reservation was never published. Rebuild the binding.")
         rows = counts.numel()
         self._jobs_for(rows)
+        # The next plan resets the three words. Never skip a reservation
+        # because an earlier group still owns the shared packets.
+        self.jobs[rows][-1].wait_payload()
+        self.storage.publishing = True
         self.pending = source, destination, counts
         self.attention_rows = None
         self.single_row = rows == 1 and self.storage.native_control is not None
@@ -208,6 +217,7 @@ class CpuPrefetch:
         ticket = self._prepare_step(source, destination, counts)
         if storage.native_control is not None:
             reserve_prefetch_mapped(source, counts, storage.staging, storage.control, *storage.mapped_dvas, ticket)
+            storage.publishing = False
             return
         storage.stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(storage.stream):
@@ -221,15 +231,25 @@ class CpuPrefetch:
                 ticket,
             )
             storage.mailbox.copy_(storage.control[2:3], non_blocking=True)
+        storage.publishing = False
+
+    def wait_payload(self, layer):
+        """Order the current stream after this layer's payload DMA."""
+        if self.storage.publishing:
+            raise RuntimeError("HiSparse follower cannot wait for an unpublished prefetch ticket")
+        self.jobs[self.pending[2].numel()][layer].wait_payload()
+
+    def fused_payload(self, layer):
+        """Return the dense BF16 packet on the waiting stream, excluding its header."""
+        self.wait_payload(layer)
+        return self.storage.staging[layer][_HEADER:].view(torch.bfloat16).view(-1, 1, 1, 576)
 
     def _scatter(self, layer):
         source, destination, counts = self.pending
-        mapping, host, hot = self.layers[layer]
-        storage = self.storage
-        scatter_opportunistic(
-            storage.staging[layer],
-            storage.control,
-            mapping,
+        _, host, hot = self.layers[layer]
+        self.wait_payload(layer)
+        scatter_required(
+            self.storage.staging[layer],
             host,
             hot,
             source,
@@ -239,7 +259,7 @@ class CpuPrefetch:
         )
 
     def stage(self, layer):
-        """Start a multi-row refill alongside QKV without waiting for the CPU."""
+        """Queue a payload wait and refill alongside QKV on the side stream."""
         if self.single_row:
             return
         storage = self.storage
@@ -251,7 +271,7 @@ class CpuPrefetch:
 
     def wait(self, layer):
         if self.single_row:
-            # A single query has a short scatter. Read the ready word at SFA
+            # A single query has a short scatter. Wait for the payload at SFA
             # consumption and avoid two cross-stream events per follower.
             self._scatter(layer)
             return

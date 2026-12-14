@@ -4,6 +4,11 @@
 
 - The **functions** refill compact misses in the packed HiSparse Hot cache.
   `sparse_copy` reads the layer's Host mirror through a MemFabric mapping.
+  Production CPU-prefetched followers use `scatter_required` after a stream
+  wait on their own HBM completion word. The launch passes a zero Host
+  address and omits the status pointer. This specialization reads payloads
+  exclusively from staging. A packet must hold all query rows times top-k.
+  The following diagnostic interfaces retain their original behavior.
   `scatter_prefetched` reads a compact HBM payload after the CPU publishes it
   and uses the same mapped Host source as a fallback. `scatter_opportunistic`
   samples the CPU completion word independently on each vector core within
@@ -14,7 +19,7 @@
 - The **staged address** for column `c` of query `q` is
   `staging_base + 64 + (sum(live[:q]) + c) * W`, where
   `live[i] = min(K, max(0, counts[i]))`. Only columns below `live[q]`
-  participate. All three functions use the same HMA destination formula.
+  participate. All functions use the same HMA destination formula.
 - Three followers can share one opportunistic packet. For packed ordinal
   `j = sum(live[:q]) + c`, follower `packet_layer` reads
   `staging_base + 64 + (3 * j + packet_layer) * W`. Each group of three
@@ -58,7 +63,7 @@
 | `staging` | Input | A 64-byte header followed by tightly packed KV rows | UINT8 | Contiguous NPU vector, INT32-aligned for status and INT64-aligned for opportunistic refill |
 | `control` | Input | Reservation control from `reserve_prefetch` for the current step | INT64 | Contiguous NPU `[3]` |
 | `signal` | Input | Optional leader reservation control and registered device address of its CPU mailbox | Tensor and integer | NPU INT64 `[3]` and UINT64-aligned DVA |
-| `totals` | Input/Output | Optional cumulative counters for opportunistic refill, initialized to zero once | INT64 | Contiguous NPU `[vector_cores, 3]` owned by this layer |
+| `totals` | Input/Output | Optional cumulative counters for staged refill, initialized to zero once | INT64 | Contiguous NPU `[vector_cores, 3]` owned by this layer |
 | `packet_layer` | Attribute | Follower index in a shared three-layer packet. Omit it for single-layer staging | Python integer or `None` | 0, 1 or 2 |
 | `host_mapping` / `mapping` | Input | Live MemFabric mapping on the current NPU | `MappedHostTensor` | Device virtual address with view offset |
 | `host_cache` | Input | Source KV mirror for one layer | Packed payload | Contiguous CPU `[host_rows, width]` |
@@ -98,10 +103,8 @@
 - The launch specializes on the packed byte width and copy mode. Direct
   mode omits the status load and packed row counter. With CPU prefetch
   disabled, warmup compiles the three direct widths. Enabling
-  `hisparse_cpu_prefetch` additionally warms the signaling leader, status-based scatter and the
-  fast and measured opportunistic variants for single-layer and shared
-  three-layer packets. Shared-packet layer indices use one runtime scalar
-  across all three followers for each width and accounting mode. Capacities,
+  `hisparse_cpu_prefetch` additionally warms the signaling leader and the
+  fast and measured variants of required scatter. Capacities,
   counts, addresses and page geometry can vary without recompiling the
   kernel when their scalar types stay the same.
 

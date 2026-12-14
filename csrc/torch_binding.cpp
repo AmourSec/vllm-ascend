@@ -2848,6 +2848,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
               torch::arg("staging"), torch::arg("is_cpu_mapped") = false})
         .def("submit", &vllm_ascend::hisparse::CpuPrefetch::submit)
         .def("wait_ready", &vllm_ascend::hisparse::CpuPrefetch::wait_ready)
+        .def("wait_payload", &vllm_ascend::hisparse::CpuPrefetch::wait_payload)
         .def("stats", &vllm_ascend::hisparse::CpuPrefetch::stats);
     ops.class_<vllm_ascend::hisparse::PrefetchWorker>("HiSparsePrefetchWorker")
         .def(torch::init<at::Tensor, bool>(), "", {torch::arg("mailbox"), torch::arg("is_cpu_mapped") = false})
@@ -2858,6 +2859,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         .def("add", &vllm_ascend::hisparse::PrefetchWorker::add)
         .def("add_grouped", &vllm_ascend::hisparse::PrefetchWorker::add_grouped)
         .def("add_pipelined", &vllm_ascend::hisparse::PrefetchWorker::add_pipelined)
+        .def("add_required", &vllm_ascend::hisparse::PrefetchWorker::add_required)
         .def("stats", &vllm_ascend::hisparse::PrefetchWorker::stats)
         .def("snapshot_stats", &vllm_ascend::hisparse::PrefetchWorker::snapshot_stats);
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
@@ -3132,6 +3134,10 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                           int next_tokens=9223372036854775807, int attention_mode=2,"
         "                           bool return_softmax_lse=False) -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
     );
+    ops.def("hisparse_scatter_sfa(Tensor query, Tensor(a!) hot, Tensor payload, Tensor sparse_indices, "
+            "Tensor destinations, Tensor counts, Tensor query_ends, Tensor lengths, Tensor query_rope, "
+            "float scale_value, int stride_rows) -> Tensor");
+    ops.impl("hisparse_scatter_sfa", torch::kPrivateUse1, &vllm_ascend::hisparse_scatter_sfa);
     ops.impl("npu_sparse_flash_attention", torch::kPrivateUse1, &vllm_ascend::npu_sparse_flash_attention);
 
     ops.def(

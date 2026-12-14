@@ -94,6 +94,7 @@ public:
 
     // 初始化LocalTensor
     __aicore__ inline void InitLocalBuffer(TPipe *pipe, ConstInfo &constInfo);
+    __aicore__ inline void ScatterPrefetched(__gm__ uint8_t *value, __gm__ uint8_t *keyRope);
     // 初始化attentionOutGM
     __aicore__ inline void CleanOutput(__gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxMax,
                                        __gm__ uint8_t *softmaxSum, ConstInfo &constInfo);
@@ -267,6 +268,61 @@ SFAVectorService<TEMPLATE_ARGS>::CopyInSingleKv(LocalTensor<KV_T> kvInUb, int64_
     intriParams.blockLen = constInfo.sparseBlockSize * constInfo.dSizeRope *sizeof(KV_T);
     intriParams.dstStride = 512 / BUFFER_SIZE_BYTE_32B;
     DataCopyPad(kvInUb[startRow * 576 + 512], keyRopeGm[keyOffset * 64], intriParams, padParams); // combineDimAlign
+}
+
+// Only the scatter layout uses value as a compact staging payload, keyRope
+// as int32 counts and blockTable as the plan's unique logical Hot slots.
+// The producer has completed H2D before this kernel starts. Staging offsets
+// are prefix sums of counts, while destinations retain a fixed top-k stride.
+TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
+SFAVectorService<TEMPLATE_ARGS>::ScatterPrefetched(__gm__ uint8_t *value, __gm__ uint8_t *keyRope)
+{
+    constexpr uint32_t width = 576;
+    constexpr uint32_t blockSize = 128;
+    constexpr uint32_t topK = 2048;
+    constexpr uint32_t tileRows = 4;
+    GlobalTensor<KV_T> payload;
+    GlobalTensor<int32_t> counts;
+    payload.SetGlobalBuffer((__gm__ KV_T *)value);
+    counts.SetGlobalBuffer((__gm__ int32_t *)keyRope);
+
+    const auto &params = this->tilingData->baseParams;
+    const uint64_t stride = params.preTokens;
+    const uint32_t capacity = params.maxBlockNumPerBatch * blockSize;
+    const uint32_t payloadRows = params.nextTokens;
+    const uint32_t team = GetBlockNum() * CV_RATIO;
+    uint32_t tile = GetBlockIdx();
+    uint32_t prefix = 0;
+    uint32_t pingPong = 0;
+    for (uint32_t row = 0; row < params.batchSize; ++row) {
+        const uint32_t count = static_cast<uint32_t>(counts.GetValue(row));
+        if (unlikely(count > topK || count > payloadRows - prefix)) {
+            break;
+        }
+        const uint32_t tiles = (count + tileRows - 1) / tileRows;
+        for (; tile < tiles; tile += team) {
+            const uint32_t start = tile * tileRows;
+            const uint32_t n = count - start < tileRows ? count - start : tileRows;
+            LocalTensor<KV_T> ub = stage0OutBuf[pingPong].template Get<KV_T>();
+            WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[pingPong]);
+            DataCopy(ub, payload[static_cast<uint64_t>(prefix + start) * width], n * width);
+            SetFlag<HardEvent::MTE2_MTE3>(mte2ToMte3[pingPong]);
+            WaitFlag<HardEvent::MTE2_MTE3>(mte2ToMte3[pingPong]);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t slot = static_cast<uint32_t>(blockTableGm.GetValue(row * topK + start + i));
+                const uint64_t physical = (slot / blockSize) * stride + slot % blockSize;
+                if (likely(physical < capacity)) {
+                    DataCopy(keyGm[physical * width], ub[i * width], width);
+                }
+            }
+            SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[pingPong]);
+            pingPong ^= 1;
+        }
+        // Carry the round-robin position across uneven and empty batches.
+        tile -= tiles;
+        prefix += count;
+    }
+    PipeBarrier<PIPE_ALL>();
 }
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
@@ -453,7 +509,7 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
         WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[pingPong]);
         while (dealRow < Min(16, sparseCalSize) && s2 < sparseS2End) { // 拷贝满16行或者遇到-1
             GetRealCmpS2Idx(token0Idx, token1Idx, s2, runInfo, constInfo);
-            if constexpr (KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_PACKED) {
+            if constexpr (KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_PACKED || KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_SCATTER) {
                 // Physical IDs are already in attention order. Never sort a
                 // descending pair for DMA or merge repeated indices.
                 const uint32_t capacity = maxBlockNumPerBatch * blockSize;
@@ -900,6 +956,7 @@ public:
         CVSharedParams &sharedParams, int32_t aicIdx, uint8_t subBlockIdx, __gm__ uint8_t *actualSeqLengthsQ,
         __gm__ uint8_t *actualSeqLengths) {};
     __aicore__ inline void InitLocalBuffer(TPipe *pipe, ConstInfo &constInfo) {}
+    __aicore__ inline void ScatterPrefetched(__gm__ uint8_t *value, __gm__ uint8_t *keyRope) {}
     __aicore__ inline void ProcessVec1(Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputBuf,
         Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> &bmm1ResBuf, RunInfo &runInfo,
         ConstInfo &constInfo) {}

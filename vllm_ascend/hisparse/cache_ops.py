@@ -354,6 +354,7 @@ class HiSparseNPUOps:
                     ):
                         raise RuntimeError("HiSparse leader refill descriptors differ from the preceding ordered plan")
                     sparse_copy(self.host_mapping, host_cache, hot_cache, *actual, signal=signal)
+                    self.prefetch.storage.publishing = False
                     return
                 self.prefetch.start(miss_global_indices, miss_hot_indices, miss_counts)
             sparse_copy(self.host_mapping, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts)

@@ -37,6 +37,7 @@ enum class SFA_LAYOUT {
     TND = 1,
     PA_BSND = 2,
     PA_BSND_PACKED = SFA_LAYOUT_PA_BSND_PACKED,
+    PA_BSND_SCATTER = SFA_LAYOUT_PA_BSND_SCATTER,
 };
 
 enum class SFATemplateMode {

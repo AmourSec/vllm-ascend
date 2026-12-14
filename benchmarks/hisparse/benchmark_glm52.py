@@ -17,8 +17,9 @@ while the caller is still enqueueing requests.
 For a separate untimed byte check on TP1, use --ordered --verify-copy --batch 4
 --input-len 8192 --output-len 8 --kv-cache-gib 1. Increase context or decrease
 the KV budget if all pages remain resident. Add --cpu-prefetch to measure the
-fraction of each follower's miss rows actually consumed from staging. CPU
-completions can span decode steps and are reported separately.
+fraction of each follower's miss rows consumed from staging. For a timing
+comparison use --ordered --cpu-prefetch --packed-sfa with and without
+--fused-refill. Copy instrumentation disables fused attention.
 Add --audit-accepted-drafts N to the byte check to exercise acceptance of N
 drafts followed by a rejection using the synthetic rejection sampler.
 For a TP1 decode trace, add --in-process --profile-dir TRACE. Each repetition
@@ -53,6 +54,8 @@ def engine_options(args):
         additional["hisparse_cpu_prefetch"] = True
     if getattr(args, "packed_sfa", False):
         additional["hisparse_packed_sfa"] = True
+    if getattr(args, "fused_refill", False):
+        additional["hisparse_fused_refill"] = True
     options = dict(
         model=str(args.model.resolve()),
         seed=args.seed,
@@ -613,6 +616,7 @@ def run(args):
         "ordered",
         "cpu_prefetch",
         "packed_sfa",
+        "fused_refill",
         "output",
         "model",
         "prompts",
@@ -686,6 +690,7 @@ def run(args):
         ordered=args.ordered,
         cpu_prefetch=args.cpu_prefetch,
         packed_sfa=getattr(args, "packed_sfa", False),
+        fused_refill=getattr(args, "fused_refill", False),
         workload=workload,
         summary=summary,
         counters=counters,
@@ -741,6 +746,7 @@ def main():
     bench.add_argument(
         "--packed-sfa", action="store_true", help="Read BF16 KV directly with the PA_BSND_PACKED operator build"
     )
+    bench.add_argument("--fused-refill", action="store_true", help="Fuse CPU packet scatter into packed BF16 SFA")
     bench.add_argument("--verify-copy", action="store_true", help="Untimed TP1 current KV and bidirectional byte audit")
     bench.add_argument(
         "--audit-accepted-drafts",
@@ -782,6 +788,8 @@ def main():
             bench.error("--cpu-prefetch requires --ordered")
         if args.packed_sfa and not args.cpu_prefetch:
             bench.error("--packed-sfa requires --cpu-prefetch")
+        if args.fused_refill and (not args.packed_sfa or args.verify_copy):
+            bench.error("--fused-refill requires --packed-sfa and is incompatible with --verify-copy instrumentation")
         if args.verify_copy and (not args.ordered or args.tp != 1 or not 1 <= args.batch <= 4):
             bench.error("--verify-copy requires --ordered, TP1 and batch 1–4")
         warmup = 0 if args.verify_copy else args.warmup_steps

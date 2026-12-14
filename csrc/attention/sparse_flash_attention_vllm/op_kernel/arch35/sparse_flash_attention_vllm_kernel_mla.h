@@ -184,6 +184,11 @@ template <typename CubeBlockType, typename VecBlockType>
         workspace, tiling, tPipe); // gm设置
     this->InitCalcParamsEach();
     this->InitLocalBuffer();
+    if constexpr (KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_SCATTER) {
+        if ASCEND_IS_AIV {
+            vecBlock.ScatterPrefetched(value, keyRope);
+        }
+    }
 }
 
 template <typename CubeBlockType, typename VecBlockType> __aicore__ inline
@@ -485,8 +490,9 @@ __aicore__ inline void SparseFlashAttentionVllmKernelMla<CubeBlockType, VecBlock
 template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void SparseFlashAttentionVllmKernelMla<CubeBlockType, VecBlockType>::Process()
 {
-    // SyncAll Cube和Vector都需要调用
-    if (this->sharedParams.needInit) {
+    // Every AIC and AIV, including idle cores, must join before any core
+    // reads Hot. ProcessMainLoop may return early on idle cores.
+    if (KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_SCATTER || this->sharedParams.needInit) {
         SyncAll<false>();
     }
 

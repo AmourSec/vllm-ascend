@@ -121,23 +121,51 @@ required. Enable both options in the same argument.
 to decode-only batches in ordered groups with one indexer and exactly three
 followers. Other groups and batches keep their existing refill path.
 
-The indexer layer reserves an HBM packet while preparing its plan. After
-SparseKvPlan returns, the device writes live counts and source row IDs to a
-separate registered Host control page. The leader's MTE refill publishes a
-ticket on that page. The CPU worker uses the ticket on every graph replay
-to gather the three followers' rows into one packet. It issues a single
-contiguous `halMemcpyBatch` for a nonempty group and publishes one 64-bit
-completion word after the driver returns. Single-query decode checks that
-word in the scatter just before SFA. Multi-row decode can scatter alongside
-QKV and joins the transfer before attention. Late and over-capacity packets
-fall back to the original mapped Host rows without blocking SFA.
+The indexer publishes one ticket when its ordered plan is ready and refills
+its own Hot rows using MTE. For each follower in order, the CPU gathers
+the missing rows, queues a Host-to-device transfer and publishes a completion
+word on the transfer stream. The next gather can run during the previous
+transfer. Even an empty payload publishes completion.
 
-Equal-sized groups share one worker, a pinned CPU packing buffer and HBM
-space for up to 16,384 miss rows per follower. Without native Host control
-mapping, the worker uses device descriptor snapshots, a D2H ticket and
-three individual staging packets. Ranks with an imported Host data pool that
-has no local CPU mapping keep the MTE refill. The option is experimental.
-Measure decode latency at your intended context length and batch size.
+Each follower waits for its own completion word before reading the HBM
+packet. Multi-row decode enqueues the wait and scatter on a side stream
+alongside QKV projection. Single-query decode waits on the main stream.
+A late transfer delays the consumer. The follower never fetches missing
+rows from the Host mirror while waiting. Publishing invalid descriptors or
+failing to transfer a required payload terminates the worker process to
+avoid serving stale KV. A rank whose imported Host pool lacks a CPU mapping
+continues to use the original MTE path without starting a CPU worker.
+
+Equal-sized groups share three HBM packets. Each packet needs 64 header
+bytes plus the maximum number of decode query rows times top-k times KV
+row bytes, rounded up to a multiple of 64. At 16 query rows, top-k 2048
+and 1152 bytes per row, the three packets use 108 MiB plus 192 bytes.
+The runtime reserves this space during profiling. With native Host control
+mapping the CPU also uses three pinned packets. The descriptor snapshot
+path uses one pinned packet and copies the layers sequentially.
+
+#### Fused refill and sparse attention
+
+Rebuild both the extension and the Ascend 950DT custom operators before
+enabling the experimental fused path. Use the same build on all ranks.
+
+```bash
+--additional-config '{"hisparse_ordered_plan":true,"hisparse_cpu_prefetch":true,"hisparse_packed_sfa":true,"hisparse_fused_refill":true}'
+```
+
+`hisparse_packed_sfa` lets SFA read packed BF16 KV directly.
+`hisparse_fused_refill` lets the same kernel scatter a completed packet
+into the layer's Hot pages before reading them. A device-wide barrier
+separates the writes and attention reads. This saves a kernel launch and
+moves the scatter from the QKV side stream into the attention critical
+path. Benchmark both settings with your workload.
+
+Fusion applies to mapped, uninstrumented decode followers with a shared
+selection, 2 to 32 query rows, top-k 2048 and a contiguous physical cache
+of 128-row pages with 512 latent and 64 RoPE elements per row. If the cache
+view, plan or query shape is incompatible, the follower uses separate
+scatter and attention with the same mandatory payload wait. A failed
+fused dispatch is fatal because it may already have modified the cache.
 
 ### INT8 KV cache
 
