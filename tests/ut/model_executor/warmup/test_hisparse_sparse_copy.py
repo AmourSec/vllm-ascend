@@ -10,9 +10,30 @@ import torch
 
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 from vllm_ascend.ops.triton import hisparse_sparse_copy as refill
+from vllm_ascend.ops.triton.hisparse_qkv_split import HiSparseQkvSplitKernel, register_qkv_split_warmup
 
 
 class TestHiSparseSparseCopy(unittest.TestCase):
+    def test_qkv_split_warmup_only_for_split_followers(self):
+        config = make_mock_vllm_config()
+        launcher = HiSparseQkvSplitKernel()
+        for mode in ("off", "projection"):
+            config.additional_config = {"hisparse_qkv_refill": mode}
+            self.assertEqual(launcher.get_warmup_keys(config), [])
+        config.additional_config = {"hisparse_qkv_refill": "split"}
+        registry = make_registry(config)
+        with registry.activate():
+            register_qkv_split_warmup(config)
+        self.assertEqual(len(registry), 1)
+        (key,) = launcher.get_warmup_keys(config)
+        with patch.object(launcher, "kernel") as kernel:
+            launcher.compile(key)
+            kernel.__getitem__.assert_not_called()
+            args = kernel.warmup.call_args.kwargs
+            self.assertEqual((args["Q_RANK"], args["KV_WIDTH"], args["TOPK"]), (2048, 576, 2048))
+            self.assertEqual(args["payload_ptr"].dtype, torch.bfloat16)
+            self.assertEqual(args["counts_ptr"].dtype, torch.int32)
+
     def test_warmup_covers_each_packed_row_and_never_launches(self):
         config = make_mock_vllm_config()
         registry = make_registry(config)

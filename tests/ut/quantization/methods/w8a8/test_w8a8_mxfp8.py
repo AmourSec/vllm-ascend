@@ -96,6 +96,33 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertTrue(layer.weight.data.is_contiguous())
         self.assertTrue(layer.weight_scale.data.is_contiguous())
 
+    def test_hisparse_qkv_projection_reload(self):
+        layer = nn.Module()
+        layer.skip_weight_nz_conversion = True
+        weight = torch.empty((2624, 6144), dtype=torch.float8_e4m3fn)
+        scale = torch.empty((2624, 192), dtype=torch.uint8)
+        layer.weight = nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale = nn.Parameter(scale, requires_grad=False)
+        self.scheme.process_weights_after_loading(layer)
+        self.assertFalse(hasattr(layer, "_hisparse_qkv_weight"))
+        layer._hisparse_qkv_projection = True
+        addresses = []
+        for byte in (71, 93):
+            self.scheme.restore_weights_for_rl_loading(layer)
+            layer.weight.data.view(torch.uint8).fill_(byte)
+            layer.weight_scale.data.fill_(byte + 1)
+            self.scheme.process_weights_after_loading(layer)
+            w, ws = layer._hisparse_qkv_weight, layer._hisparse_qkv_scale
+            addresses.append((w.data_ptr(), ws.data_ptr()))
+            self.assertTrue(w.is_contiguous() and ws.is_contiguous())
+            self.assertEqual(w.shape, (2624, 6144))
+            self.assertEqual(ws.shape, (2624, 96, 2))
+            self.assertTrue((w.view(torch.uint8) == byte).all())
+            self.assertTrue((ws == byte + 1).all())
+            self.assertNotIn("_hisparse_qkv_weight", layer.state_dict())
+            self.assertNotIn("_hisparse_qkv_scale", layer.state_dict())
+        self.assertEqual(addresses[0], addresses[1])
+
     def _prepare_pcp_o_proj(self, world_size, rank):
         layer = nn.Module()
         layer.input_size = layer.input_size_per_partition = 256

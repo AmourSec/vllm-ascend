@@ -688,6 +688,7 @@ class AscendConfig:
             "hisparse_cpu_prefetch": false,
             "hisparse_packed_sfa": false,
             "hisparse_fused_refill": false,
+            "hisparse_qkv_refill": "off",
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -828,6 +829,7 @@ class AscendConfig:
     # Requires the matching custom operator package with PA_BSND_PACKED support.
     hisparse_packed_sfa: bool = False
     hisparse_fused_refill: bool = False
+    hisparse_qkv_refill: Literal["off", "split", "projection"] = "off"
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -933,6 +935,11 @@ class AscendConfig:
             raise ValueError("hisparse_packed_sfa requires hisparse_cpu_prefetch=True")
         if self.hisparse_fused_refill and not self.hisparse_packed_sfa:
             raise ValueError("hisparse_fused_refill requires hisparse_packed_sfa=True")
+        if self.hisparse_qkv_refill != "off":
+            if not self.hisparse_cpu_prefetch:
+                raise ValueError("hisparse_qkv_refill requires hisparse_cpu_prefetch=True")
+            if self.hisparse_fused_refill:
+                raise ValueError("hisparse_qkv_refill and hisparse_fused_refill are mutually exclusive")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.

@@ -1223,6 +1223,83 @@ def test_ordered_leader_passes_live_writer_slots_and_clears_them_for_mixed_batch
     assert active_at_swap == [group_swap, False]
 
 
+@pytest.mark.parametrize("mode", ["split", "projection"])
+@pytest.mark.parametrize("case", ["supported", "measured", "single", "too_many", "hidden_width"])
+def test_qkv_refill_waits_and_writes_hot_once_before_attention(monkeypatch, mode, case):
+    from contextlib import nullcontext
+
+    from vllm_ascend.hisparse import cpu_prefetch
+
+    rows = {"single": 1, "too_many": 17}.get(case, 4)
+    hidden = torch.empty((rows, 4096 if case == "hidden_width" else 6144), dtype=torch.bfloat16)
+    qkv = torch.zeros((rows, 2624), dtype=hidden.dtype)
+    hot = torch.empty((6, 128, 576), dtype=hidden.dtype)[1::4]
+    ids = torch.zeros((rows, 2048), dtype=torch.int32)
+    counts = torch.zeros(rows, dtype=torch.int32)
+    counts[0] = 1
+    packet = torch.empty(64 + 576 * 2, dtype=torch.uint8)
+    events = Mock()
+    current = NS(wait_event=lambda _: events.join())
+    npu = NS(Event=Mock(), current_stream=lambda: current, stream=lambda _: nullcontext())
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    storage = NS(staging=[packet], native_control=object(), publishing=False, stream=Mock())
+    pf = cpu_prefetch.CpuPrefetch(storage)
+    pf.active = True
+    pf.single_row = rows == 1
+    pf.jobs[rows] = [events]
+    pf.pending = ids, ids, counts
+    pf.layers[0] = (None, object(), hot)
+    if case == "measured":
+        pf.totals = [object()]
+
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.index_group_index, impl.index_group = 1, Mock()
+    impl.pcp_enabled = impl.enable_sparse_sfa_c8 = False
+    impl.q_lora_rank, impl.kv_lora_rank, impl.qk_rope_head_dim = 2048, 512, 64
+    impl._qkv_refill = mode
+    impl._workspace = impl._kv_workspace = Mock()
+    proj = impl.fused_qkv_a_proj = Mock(return_value=(qkv,))
+    proj._hisparse_qkv_weight, proj._hisparse_qkv_scale = object(), object()
+    proj.quant_method.quant_method._quantize_input.return_value = hidden, torch.empty(rows, 96, 2, dtype=torch.uint8)
+    ops = NS(prefetch=pf, follower=0, attention_capacity=0)
+    impl.hisparse_cache = NS(runtime=NS(cache_ops=ops), source_block_table=ids, swap_in=Mock(return_value=ids))
+    metadata = NS(
+        num_prefills=0, num_decode_tokens=rows, req_id_per_token=counts, query_start_loc=counts, block_size=128
+    )
+
+    def write(path, payload, target, destination, lengths):
+        assert target is hot and destination is ids and lengths is counts
+        assert payload.data_ptr() == packet.data_ptr() + (0 if path == "separate" else 64)
+        events.write(path)
+        return qkv.split([2048, 576], dim=-1)
+
+    def separate(staging, host, target, source, destination, lengths, *, totals):
+        assert totals is (pf.totals[0] if case == "measured" else None)
+        write("separate", staging, target, destination, lengths)
+
+    def forward(*args):
+        q, kv = impl._project_qkv_a(hidden)
+        assert q.shape == (rows, 2048) and kv.shape == (rows, 576)
+        return impl._execute_sparse_flash_attention_process(q, None, None, ids, metadata, None, None)
+
+    def attention(q, *args, **kwargs):
+        events.read()
+        return q
+
+    impl._attention_physical = attention
+    monkeypatch.setattr(cpu_prefetch, "scatter_required", separate)
+    monkeypatch.setattr(sfa_hisparse, "split_and_scatter", lambda qkv, *args: write("split", *args[:-1]))
+    monkeypatch.setattr(
+        torch.ops._C_ascend, "hisparse_qkv_scatter", lambda *args: write("projection", *args[4:]), raising=False
+    )
+    with patch.object(sfa_hisparse.AscendSFAImpl, "forward", side_effect=forward):
+        impl.forward("layer", hidden, None, metadata)
+    path = mode if case == "supported" else "separate"
+    join = [call.join()] if path == "separate" and rows > 1 else []
+    assert events.mock_calls == [call.wait_payload(), call.write(path), *join, call.read()]
+    assert impl._qkv_job is None and not impl._qkv_done
+
+
 class TestOrderedPrefetchDispatch(TestCase):
     def test_packed_sfa_reuses_ordered_ids_and_falls_back_before_dispatch(self):
         from contextlib import nullcontext

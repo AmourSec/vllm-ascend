@@ -244,6 +244,26 @@ class TestGlm52Benchmark(unittest.TestCase):
             self.assertEqual(categories["plan"]["exposed_us"], 2)
             self.assertEqual(categories["other_kernel"]["task_us"], 6)
 
+    def test_qkv_refill_requires_cpu_packets_and_exclusive_ownership(self):
+        main = _SCRIPT["main"]
+        argv = ["bench", "run", "model", "out.json", "--ordered", "--qkv-refill"]
+        for mode in ("split", "projection"):
+            for flags, error in (
+                ([], "--qkv-refill requires --cpu-prefetch"),
+                (
+                    ["--cpu-prefetch", "--packed-sfa", "--fused-refill"],
+                    "--qkv-refill is incompatible with --fused-refill",
+                ),
+            ):
+                with (
+                    self.subTest(mode=mode, flags=flags),
+                    patch("sys.argv", [*argv, mode, *flags]),
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                    self.assertRaises(SystemExit),
+                ):
+                    main()
+                self.assertIn(error, stderr.getvalue())
+
     def test_cpu_prefetch_cli_and_workload_compatibility(self):
         main = _SCRIPT["main"]
         with (
@@ -284,6 +304,19 @@ class TestGlm52Benchmark(unittest.TestCase):
             self.assertNotIn("cpu_prefetch", after["workload"])
             self.assertEqual(before["workload"], after["workload"])
             self.assertFalse(after["packed_sfa"])
+            self.assertEqual(after["qkv_refill"], "off")
+            self.assertNotIn("hisparse_qkv_refill", config)
+            for mode in ("off", "split", "projection"):
+                path = Path(tmp) / f"qkv_{mode}.json"
+                flags = ["--ordered", "--cpu-prefetch", "--qkv-refill", mode]
+                with patch("sys.argv", ["bench", "run", "model", str(path), *flags]):
+                    main()
+                config = vllm.LLM.call_args.kwargs["additional_config"]
+                self.assertEqual(config.get("hisparse_qkv_refill", "off"), mode)
+                qkv = json.loads(path.read_bytes())
+                self.assertEqual(qkv["qkv_refill"], mode)
+                self.assertEqual(qkv["workload"], after["workload"])
+                self.assertEqual(compare(after, qkv, ordered_baseline=True)["matched_tokens"], 64)
             direct = str(Path(tmp) / "direct.json")
             with patch("sys.argv", ["bench", "run", "model", direct, "--ordered", "--cpu-prefetch", "--packed-sfa"]):
                 main()

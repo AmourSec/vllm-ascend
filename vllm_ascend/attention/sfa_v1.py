@@ -2090,6 +2090,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
         return indexer_metadata
 
+    def _project_qkv_a(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
+        qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+        return qkv_lora.split([self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1)
+
     @staticmethod
     def _has_pcp_prefill_for_o_proj(attn_metadata: M) -> bool:
         # A short prefill shard can look like decode locally.
@@ -2225,12 +2230,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._on_kv_cache_written(kv_cache, attn_metadata)
         # native
         else:
-            assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-            q_c, kv_no_split = qkv_lora.split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
+            q_c, kv_no_split = self._project_qkv_a(hidden_states)
             assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
             q_c = self.q_a_layernorm(q_c)
 

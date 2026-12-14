@@ -329,6 +329,20 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
         else:
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
+        if (
+            getattr(layer, "_hisparse_qkv_projection", False)
+            and padded_weight.shape == (2624, 6144)
+            and reshaped_scale.shape == (2624, 96, 2)
+            and padded_weight.dtype == torch.float8_e4m3fn
+            and reshaped_scale.dtype == torch.uint8
+        ):
+            # Preserve checkpoint order only for opted-in decode followers.
+            # Prefill still uses the vendor layout. Refresh captured addresses in place.
+            for name, data in (("_hisparse_qkv_weight", padded_weight), ("_hisparse_qkv_scale", reshaped_scale)):
+                if hasattr(layer, name):
+                    getattr(layer, name).copy_(data)
+                else:
+                    layer.register_buffer(name, data.clone(memory_format=torch.contiguous_format), persistent=False)
         target_scale = reshaped_scale.transpose(0, 1)
 
         transposed_weight = padded_weight.transpose(0, 1).contiguous()

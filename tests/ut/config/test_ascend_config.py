@@ -2457,6 +2457,15 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertTrue(build(**mapped, hisparse_packed_sfa=True, hisparse_fused_refill=True).hisparse_fused_refill)
         with self.assertRaisesRegex(ValueError, "hisparse_fused_refill requires hisparse_packed_sfa"):
             build(**mapped, hisparse_fused_refill=True)
+        self.assertEqual(build(**mapped).hisparse_qkv_refill, "off")
+        for mode in ("split", "projection"):
+            self.assertEqual(build(**mapped, hisparse_qkv_refill=mode).hisparse_qkv_refill, mode)
+        with self.assertRaisesRegex(ValueError, "hisparse_qkv_refill requires hisparse_cpu_prefetch"):
+            build(hisparse_qkv_refill="projection")
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            build(**mapped, hisparse_packed_sfa=True, hisparse_fused_refill=True, hisparse_qkv_refill="split")
+        with self.assertRaises(ValueError):
+            build(**mapped, hisparse_qkv_refill="unsupported")
         with self.assertRaisesRegex(ValueError, "hisparse_packed_sfa requires hisparse_cpu_prefetch"):
             build(hisparse_ordered_plan=True, hisparse_packed_sfa=True)
         with self.assertRaisesRegex(ValueError, "hisparse_cpu_prefetch requires hisparse_ordered_plan"):
