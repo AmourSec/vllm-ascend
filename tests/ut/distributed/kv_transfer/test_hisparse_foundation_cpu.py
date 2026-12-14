@@ -33,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
     SparseCacheRole,
+    UniformTypeKVCacheSpecs,
     create_kv_cache_views,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -852,7 +853,11 @@ def test_hisparse_mixed_indexer_page_layout(monkeypatch):
     _, groups, kv_cache_config = _plan_hisparse_c8_allocation(
         monkeypatch, block_size=128, num_layers=2, use_c8_indexer=True, mixed_indexer=True
     )
-    specs = {name: spec for group in groups for name, spec in get_group_layer_layouts(group).items()}
+    specs = {}
+    for group in groups:
+        spec = group.kv_cache_spec
+        for name in group.layer_names:
+            specs[name] = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
     bf16, fp8 = specs["layer_0.indexer"], specs["layer_1.indexer"]
     assert (bf16.dtype, bf16.page_size_bytes) == (torch.bfloat16, 128 * 256)
     assert (fp8.dtype, fp8.page_size_bytes) == (torch.float8_e4m3fn, 128 * 132)
