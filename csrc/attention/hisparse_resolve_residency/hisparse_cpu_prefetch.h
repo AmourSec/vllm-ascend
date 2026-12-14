@@ -189,22 +189,38 @@ public:
     void wait_ready()
     {
         TORCH_CHECK(!cpu_mapped_, "Mapped HiSparse jobs publish a nonblocking status");
+        wait_for_completion(true);
+    }
+
+    void wait_payload()
+    {
+        // An epoch ticket owns all three packets. Only the next reservation
+        // can clear them, after observing completion of the third packet.
+        wait_for_completion(false);
+    }
+
+private:
+    void wait_for_completion(bool reset)
+    {
         const auto stream = c10_npu::getCurrentNPUStream();
         TORCH_CHECK(stream.device_index() == staging_.device().index(), "HiSparse prefetch wait on the wrong NPU");
         auto* ready = ready_address();
         const auto ops = PrefetchValueOps::get();
-        auto enqueue = [ready, ops, stream]() -> int {
+        auto enqueue = [ready, ops, stream, reset]() -> int {
             auto s = stream.stream(false);
             constexpr uint32_t waitEqual = 1;  // ACL_STREAM_WAIT_VALUE_EQ
             auto rc = ops.wait(ready, 1, waitEqual, s);
             TORCH_CHECK(rc == ACL_SUCCESS, "HiSparse aclrtValueWait failed: ", rc);
-            rc = ops.write(ready, 0, 0, s);
-            TORCH_CHECK(rc == ACL_SUCCESS, "HiSparse ready reset failed: ", rc);
+            if (reset) {
+                rc = ops.write(ready, 0, 0, s);
+                TORCH_CHECK(rc == ACL_SUCCESS, "HiSparse ready reset failed: ", rc);
+            }
             return 0;
         };
         at_npu::native::OpCommand::RunOpApiV2("HiSparsePrefetchWait", enqueue);
     }
 
+public:
     std::vector<int64_t> stats() const
     {
         return {calls_.load(), rows_.load(), fallbacks_.load()};
@@ -221,7 +237,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
     using Job = c10::intrusive_ptr<CpuPrefetch>;
     using Batch = std::array<Job, 3>;
     using WeakJob = c10::weak_intrusive_ptr<CpuPrefetch>;
-    enum class Transfer { Serial, Grouped, Pipelined };
+    enum class Transfer { Serial, Grouped, Pipelined, Required };
     struct Registration {
         std::array<WeakJob, 3> jobs;
         Transfer transfer;
@@ -301,11 +317,12 @@ class PrefetchWorker final : public torch::CustomClassHolder {
         return true;
     }
 
-    void complete(CpuPrefetch& job, bool descriptors_valid, bool epoch_mode) noexcept
+    void complete(CpuPrefetch& job, bool descriptors_valid, bool epoch_mode, bool required) noexcept
     {
         job.calls_.fetch_add(1, std::memory_order_relaxed);
         bool payload_written = false;
         const int32_t status = descriptors_valid && job.gather_and_write(true, &payload_written) ? 0 : 1;
+        if (required && status) fail_closed("required snapshot gather or DMA failed", status);
         if (status) job.fallbacks_.fetch_add(1, std::memory_order_relaxed);
         std::memset(job.header_, 0, CpuPrefetch::HEADER);
         std::memcpy(job.header_, &status, sizeof(status));
@@ -476,7 +493,7 @@ class PrefetchWorker final : public torch::CustomClassHolder {
     {
         // Legacy grouped registrations interleave three layers in one packet.
         // Pipelined jobs have disjoint pinned and device packets of equal size.
-        const size_t layers = transfer == Transfer::Pipelined ? 1 : batch.size();
+        const size_t layers = transfer == Transfer::Grouped ? batch.size() : 1;
         size_t rows = 0;
         const bool valid = count_rows(*batch[0], batch[0]->capacity_ / layers, rows);
         std::array<bool, 3> success{};
@@ -484,6 +501,9 @@ class PrefetchWorker final : public torch::CustomClassHolder {
             // Queue ready immediately behind this payload. While the device
             // copies it, the CPU gathers the next layer into a different slice.
             const bool ok = valid && enqueue_payload(batch.data() + i, layers, rows, i + layers < batch.size());
+            // A required consumer only proceeds on 1. Never signal success
+            // for missing data or leave an unsatisfiable wait in the graph.
+            if (!ok && transfer == Transfer::Required) fail_closed("required mapped gather or DMA failed", i);
             std::fill_n(success.begin() + i, layers, ok);
             auto rc = ops_.write(batch[i]->ready_address(), ok ? 1 : 2, 0, worker_stream_);
             if (rc != ACL_SUCCESS) fail_closed("mapped ready publication", rc);
@@ -554,10 +574,10 @@ class PrefetchWorker final : public torch::CustomClassHolder {
                 valid = read_snapshot(batch);
                 if (!valid) snapshot_fallbacks_.fetch_add(1, std::memory_order_relaxed);
             }
-            if (transfer != Transfer::Serial) {
+            if (cpu_mapped_ && transfer != Transfer::Serial) {
                 complete_mapped(batch, transfer);
             } else {
-                for (auto& job : batch) complete(*job, valid, epoch_mode);
+                for (auto& job : batch) complete(*job, valid, epoch_mode, transfer == Transfer::Required);
             }
             groups_.fetch_add(1, std::memory_order_release);
             if (epoch_mode) completed_ticket_.store(ticket, std::memory_order_release);
@@ -688,7 +708,12 @@ private:
     {
         std::lock_guard<std::mutex> guard(lock_);
         TORCH_CHECK(!stopping_.load(std::memory_order_acquire), "HiSparse prefetch worker is closed");
-        TORCH_CHECK(transfer == Transfer::Serial || cpu_mapped_, "Asynchronous HiSparse jobs need mapped descriptors");
+        const bool required = transfer == Transfer::Required;
+        const bool pipelined = transfer == Transfer::Pipelined || (required && cpu_mapped_);
+        TORCH_CHECK(transfer == Transfer::Serial || required || cpu_mapped_,
+                    "Asynchronous HiSparse jobs need mapped descriptors");
+        TORCH_CHECK(!required || descriptor_mode_.load(std::memory_order_relaxed) != DescriptorMode::Blocking,
+                    "Required HiSparse transfers need an epoch mailbox");
         TORCH_CHECK(!cpu_mapped_ || descriptor_mode_.load(std::memory_order_relaxed) == DescriptorMode::Mapped,
                     "Configure the MemFabric control region before registering jobs");
         for (size_t i = 0; i < batch.size(); ++i) {
@@ -696,6 +721,8 @@ private:
             TORCH_CHECK(j && j->staging_.device().index() == device_ && j->destination_ % 32 == 0,
                         "HiSparse follower staging must be 32-byte aligned on the worker NPU");
             TORCH_CHECK(j->cpu_mapped_ == cpu_mapped_, "HiSparse job and worker descriptor modes must match");
+            TORCH_CHECK(!required || j->capacity_ >= j->queries_ * j->topk_,
+                        "Required HiSparse packet must fit the entire plan");
             if (transfer != Transfer::Serial) {
                 TORCH_CHECK(!overlaps(j->packed_, j->host_) && !overlaps(j->packed_, mailbox_) &&
                             !overlaps(j->packed_, j->source_) && !overlaps(j->packed_, j->counts_),
@@ -711,7 +738,7 @@ private:
             }
             for (size_t k = 0; k < i; ++k) {
                 const auto& b = batch[k];
-                if (transfer == Transfer::Pipelined) {
+                if (pipelined) {
                     TORCH_CHECK(b->bytes_ == j->bytes_ && b->capacity_ == j->capacity_ &&
                                 !overlaps(b->packed_, j->packed_) && !overlaps(b->packed_, j->host_) &&
                                 !overlaps(j->packed_, b->host_),
@@ -749,6 +776,11 @@ public:
     int64_t add_pipelined(Job first, Job second, Job third)
     {
         return register_batch({std::move(first), std::move(second), std::move(third)}, Transfer::Pipelined);
+    }
+
+    int64_t add_required(Job first, Job second, Job third)
+    {
+        return register_batch({std::move(first), std::move(second), std::move(third)}, Transfer::Required);
     }
 
     std::vector<int64_t> stats() const { return {groups_.load(), recoveries_.load()}; }

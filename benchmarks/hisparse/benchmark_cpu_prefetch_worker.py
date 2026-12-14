@@ -21,7 +21,7 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.hisparse.cpu_prefetch import _FOLLOWERS, _HEADER, _MAX_PACKED_ROWS, CpuPrefetch, PrefetchStorage
+from vllm_ascend.hisparse.cpu_prefetch import _FOLLOWERS, _HEADER, CpuPrefetch, PrefetchStorage
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
 from vllm_ascend.utils import bootstrap_custom_op_env
 
@@ -112,8 +112,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--out", type=Path, help="Create a new JSONL file instead of writing to stdout")
     args = parser.parse_args()
-    if min(args.rounds, args.iterations) < 1 or any(not 0 <= n <= _MAX_PACKED_ROWS for n in args.rows):
-        parser.error(f"Use positive rounds and iterations, and rows in [0, {_MAX_PACKED_ROWS}]")
+    if min(args.rounds, args.iterations) < 1 or any(not 0 <= n <= _QUERIES * _TOPK for n in args.rows):
+        parser.error(f"Use positive rounds and iterations, and rows in [0, {_QUERIES * _TOPK}]")
 
     torch.set_num_threads(1)
     device = torch.npu.current_device()

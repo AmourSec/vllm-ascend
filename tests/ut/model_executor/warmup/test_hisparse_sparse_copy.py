@@ -39,7 +39,7 @@ class TestHiSparseSparseCopy(unittest.TestCase):
             self.assertEqual(args["mailbox_dva"], 0)
             self.assertIsNone(args["packet_layer"])
 
-    def test_prefetch_warmup_covers_status_and_opportunistic_refill_with_optional_counters(self):
+    def test_prefetch_warmup_covers_required_refill_with_optional_counters(self):
         config = make_mock_vllm_config()
         config.additional_config = {"hisparse_cpu_prefetch": True}
         launcher = refill.HiSparseCopyKernel()
@@ -52,11 +52,8 @@ class TestHiSparseSparseCopy(unittest.TestCase):
         modes = [
             (None, None, None, False),
             (None, torch.int64, None, False),
-            (torch.int32, None, None, False),
-            (torch.int64, torch.int64, None, False),
-            (torch.int64, torch.int64, torch.int64, False),
-            (torch.int64, torch.int64, None, True),
-            (torch.int64, torch.int64, torch.int64, True),
+            (None, None, None, False),
+            (None, None, torch.int64, False),
         ]
         pointers = ("status_ptr", "control_ptr", "totals_ptr")
         self.assertCountEqual(
@@ -78,6 +75,7 @@ class TestHiSparseSparseCopy(unittest.TestCase):
             else:
                 self.assertEqual(args["mailbox_dva"], 0)
             if args["staging_ptr"] is not None:
+                self.assertEqual(args["host_address"], 0)
                 self.assertEqual(args["staging_ptr"].dtype, torch.uint8)
                 self.assertEqual(args["HEADER_BYTES"], 64)
                 self.assertGreater(args["staging_rows"], 0)
@@ -89,6 +87,8 @@ class TestHiSparseSparseCopy(unittest.TestCase):
         ids = torch.empty((17, 2048), dtype=torch.int32)
         counts = torch.empty(17, dtype=torch.int32)
         mapping = SimpleNamespace(is_memfabric=True, device=hot.device, address_of=lambda _: 1 << 40)
+        with self.assertRaisesRegex(ValueError, "fit the entire plan"):
+            refill.scatter_required(torch.empty(64, dtype=torch.uint8), host, hot, ids, ids, counts)
         for staging in (
             torch.empty(64, dtype=torch.int8),
             torch.empty((1, 64), dtype=torch.uint8),

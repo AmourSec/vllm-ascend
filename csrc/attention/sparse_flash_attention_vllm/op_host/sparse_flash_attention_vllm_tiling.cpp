@@ -36,13 +36,19 @@ constexpr uint32_t PRE_LOAD_NUM = 2;
 constexpr uint32_t BLOCK_TABLE_ELEM_BYTE = 4;
 constexpr int32_t SPARSE_MODE_BAND = 4;
 constexpr char PACKED_KV_LAYOUT[] = "PA_BSND_PACKED";
+constexpr char SCATTER_KV_LAYOUT[] = "PA_BSND_SCATTER";
 constexpr uint32_t PACKED_BLOCK_SIZE = 128;
 constexpr uint32_t PACKED_HEAD_DIM = 576;
 constexpr uint32_t PACKED_TOPK = 2048;
 
+static bool IsScatterKv(const SFAParaInfo &params)
+{
+    return params.layoutKV != nullptr && std::strcmp(params.layoutKV, SCATTER_KV_LAYOUT) == 0;
+}
+
 static bool IsPackedKv(const SFAParaInfo &params)
 {
-    return params.layoutKV != nullptr && std::strcmp(params.layoutKV, PACKED_KV_LAYOUT) == 0;
+    return IsScatterKv(params) || (params.layoutKV != nullptr && std::strcmp(params.layoutKV, PACKED_KV_LAYOUT) == 0);
 }
 
 static const std::string QUERY_NAME = "query";
@@ -267,6 +273,9 @@ void SFAMlaTiling::GenTilingKey()
     // PA_BSND kernel. An older operator package must reject the new key.
     uint32_t layoutKV = IsPackedKv(sfaInfo_->opParamInfo) ? SFA_LAYOUT_PA_BSND_PACKED :
         static_cast<uint32_t>(sfaInfo_->kvLayout);
+    if (IsScatterKv(sfaInfo_->opParamInfo)) {
+        layoutKV = SFA_LAYOUT_PA_BSND_SCATTER;
+    }
     uint32_t pageAttention = 0U;
     if (sfaInfo_->kvLayout == SFALayout::PA_BSND) {
         pageAttention = 1U;
@@ -378,8 +387,11 @@ void SFAMlaTiling::FillTilingBaseParamsMla()
     tilingData_.baseParams.set_actualLenDimsKV(sfaInfo_->actualLenDimsKV);
     tilingData_.baseParams.set_outputLayout(static_cast<uint32_t>(sfaInfo_->outLayout));
     tilingData_.baseParams.set_sparseMode(sfaInfo_->sparseMode);
+    // The scatter template uses these two otherwise unused window fields for
+    // the HMA page stride (rows) and the size of the compact staging buffer.
     tilingData_.baseParams.set_preTokens(sfaInfo_->preTokens);
-    tilingData_.baseParams.set_nextTokens(sfaInfo_->nextTokens);
+    tilingData_.baseParams.set_nextTokens(IsScatterKv(sfaInfo_->opParamInfo) ?
+        sfaInfo_->opParamInfo.value.shape->GetStorageShape().GetDim(0) : sfaInfo_->nextTokens);
     tilingData_.baseParams.set_sparseBlockSize(sfaInfo_->sparseBlockSize);
     tilingData_.baseParams.set_sparseBlockCount(sfaInfo_->sparseBlockCount);
     tilingData_.baseParams.set_attentionMode(sfaInfo_->attentionMode);
@@ -775,6 +787,13 @@ ge::graphStatus SFATilingCheck::CheckSingleParaSparseIndices() const
 
 ge::graphStatus SFATilingCheck::CheckSingleParaPreTokens() const
 {
+    if (IsScatterKv(opParamInfo_)) {
+        const int64_t stride = *opParamInfo_.preTokens;
+        OP_CHECK_IF(stride < PACKED_BLOCK_SIZE || stride > INT32_MAX || stride % PACKED_BLOCK_SIZE != 0,
+            OP_LOGE(opName_, "PA_BSND_SCATTER requires a positive HMA stride in multiples of 128 rows."),
+            return ge::GRAPH_FAILED);
+        return ge::GRAPH_SUCCESS;
+    }
     OP_CHECK_IF((*opParamInfo_.preTokens != INT64_MAX),
         OP_LOGE(opName_, "preTokens should be 9223372036854775807, but got: %ld.", *opParamInfo_.preTokens),
         return ge::GRAPH_FAILED);
@@ -1203,6 +1222,19 @@ ge::graphStatus SFATilingCheck::CheckVAndKRopeShapeForPageAttention()
             OP_LOGE(opName_, "Packed KV capacity exceeds the signed int32 physical index range."),
             return ge::GRAPH_FAILED);
         shapeParams.D = PACKED_HEAD_DIM;
+        if (IsScatterKv(opParamInfo_)) {
+            OP_CHECK_IF(n2Size_ != 1 || bSize_ > INT32_MAX / PACKED_TOPK ||
+                valueShapeCmp_.GetDimNum() != 4 || valueShapeCmp_.GetDim(0) <= 0 ||
+                valueShapeCmp_.GetDim(0) > INT32_MAX || valueShapeCmp_.GetDim(1) != 1 ||
+                valueShapeCmp_.GetDim(2) != 1 || valueShapeCmp_.GetDim(3) != PACKED_HEAD_DIM ||
+                keyRopeShapeCmp_.GetDimNum() != 4 || keyRopeShapeCmp_.GetDim(0) != bSize_ ||
+                keyRopeShapeCmp_.GetDim(1) != 1 || keyRopeShapeCmp_.GetDim(2) != 1 ||
+                keyRopeShapeCmp_.GetDim(3) != 2,
+                OP_LOGE(opName_, "PA_BSND_SCATTER expects compact [capacity,1,1,576] payload and "
+                    "int32 counts viewed as [batch,1,1,2] BF16."),
+                return ge::GRAPH_FAILED);
+            return CompareShape(shapeParams, keyShapeCmp_, kvLayout_, KEY_NAME);
+        }
         if (CompareShape(shapeParams, keyShapeCmp_, kvLayout_, KEY_NAME) != ge::GRAPH_SUCCESS ||
             CompareShape(shapeParams, valueShapeCmp_, kvLayout_, VALUE_NAME) != ge::GRAPH_SUCCESS ||
             CompareShape(shapeParams, keyRopeShapeCmp_, kvLayout_, KEY_ROPE_NAME) != ge::GRAPH_SUCCESS) {
@@ -1843,6 +1875,7 @@ ge::graphStatus SFAInfoParser::GetKvLayout()
         {"BSND",        SFALayout::BSND},
         {"PA_BSND",     SFALayout::PA_BSND},
         {PACKED_KV_LAYOUT, SFALayout::PA_BSND},
+        {SCATTER_KV_LAYOUT, SFALayout::PA_BSND},
         {"TND",         SFALayout::TND}
     };
 
@@ -1894,6 +1927,14 @@ ge::graphStatus SFAInfoParser::GetMaxBlockNumPerBatch()
         return ge::GRAPH_FAILED;
     }
     maxBlockNumPerBatch_ = opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(1);
+    if (IsScatterKv(opParamInfo_)) {
+        // block_table carries one logical Hot destination per miss. The
+        // attention span is still 2048 tokens, i.e. 16 logical pages.
+        OP_CHECK_IF(opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(1) != PACKED_TOPK,
+            OP_LOGE(opName_, "PA_BSND_SCATTER requires [batch, 2048] destinations."),
+            return ge::GRAPH_FAILED);
+        maxBlockNumPerBatch_ = PACKED_TOPK / PACKED_BLOCK_SIZE;
+    }
     return ge::GRAPH_SUCCESS;
 }
 

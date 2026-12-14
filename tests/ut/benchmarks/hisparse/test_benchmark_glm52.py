@@ -290,6 +290,22 @@ class TestGlm52Benchmark(unittest.TestCase):
             self.assertTrue(vllm.LLM.call_args.kwargs["additional_config"]["hisparse_packed_sfa"])
             candidate = json.loads(Path(direct).read_bytes())
             self.assertTrue(candidate["packed_sfa"])
+            self.assertFalse(candidate["fused_refill"])
+            fused = str(Path(tmp) / "fused.json")
+            modes = ["--ordered", "--cpu-prefetch", "--packed-sfa", "--fused-refill"]
+            with patch("sys.argv", ["bench", "run", "model", fused, *modes]):
+                main()
+            self.assertTrue(vllm.LLM.call_args.kwargs["additional_config"]["hisparse_fused_refill"])
+            fusion = json.loads(Path(fused).read_bytes())
+            self.assertTrue(fusion["fused_refill"])
+            self.assertEqual(fusion["workload"], before["workload"])
+            with (
+                patch("sys.argv", ["bench", "run", "model", fused, *modes, "--verify-copy"]),
+                patch("sys.stderr", stderr),
+                self.assertRaises(SystemExit),
+            ):
+                main()
+            self.assertIn("incompatible with --verify-copy", stderr.getvalue())
             self.assertEqual(candidate["workload"], before["workload"])
             flags = ["--ordered-baseline", "--require-cpu-prefetch"]
             with patch("sys.argv", ["bench", "compare", *paths, *flags]):

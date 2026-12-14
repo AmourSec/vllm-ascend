@@ -1220,6 +1220,85 @@ class TestOrderedPrefetchDispatch(TestCase):
             self.assertIsNone(impl._pending_pack)
             self.assertIsNone(pf.attention_rows)
 
+    def test_fused_refill_requires_the_bound_hot_view_and_a_matching_selection(self):
+        impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+        impl.index_group_index = 1
+        impl._fused_refill = impl._packed_sfa = True
+        impl.pcp_enabled = impl.enable_sparse_sfa_c8 = False
+        impl.topk, impl.kv_lora_rank, impl.qk_rope_head_dim, impl.num_kv_heads = 2048, 512, 64, 1
+        impl.scale = 1.0
+        query = torch.ones((2, 64, 512), dtype=torch.bfloat16)
+        ids = torch.zeros((2, 2048), dtype=torch.int32)
+        counts = torch.tensor([1, 0], dtype=torch.int32)
+        selection = sfa_hisparse.PrefetchSelection(ids, ids, counts, ids[:, None])
+        cache = torch.empty((6, 128, 576), dtype=query.dtype)[1:]
+        hot = cache[::4]
+        pf = NS(
+            active=True,
+            storage=NS(native_control=object()),
+            staged=[False] * 3,
+            attention_rows=selection,
+            pending=(ids, ids, counts),
+            layers=[(None, None, hot)],
+            totals=None,
+            stage=Mock(),
+            wait=Mock(),
+            fused_payload=Mock(),
+        )
+        metadata = NS(num_prefills=0, num_decode_tokens=2, num_actual_tokens=2)
+        impl.hisparse_cache = NS(runtime=NS(cache_ops=NS(prefetch=pf, follower=0)))
+        impl.index_group = NS(physical_kv_cache=lambda i: cache)
+        workspace = (
+            torch.empty((2, 2048, 1, 512), dtype=query.dtype),
+            torch.empty((2, 2048, 1, 64), dtype=query.dtype),
+            torch.arange(32, dtype=torch.int32).view(2, 16),
+            torch.arange(2048, dtype=torch.int32).view(1, 1, -1),
+            torch.arange(1, 3, dtype=torch.int32),
+        )
+        impl._workspace = lambda dtype: workspace
+
+        def run(current):
+            impl._stage_refill(pf, 0, metadata)
+            self.assertTrue(impl._defer_refill)
+            impl._prefetch_attention(metadata, query.dtype)
+            return impl._attention_physical(query, query[..., :64], cache, current, prefetch=pf)
+
+        with (
+            patch.object(hisparse_ops, "pack_attention_rows") as pack,
+            patch.object(torch.ops._C_ascend, "hisparse_scatter_sfa", return_value=query.clone(), create=True) as fused,
+            patch.object(torch.ops._C_ascend, "npu_sparse_flash_attention", return_value=query, create=True) as sfa,
+        ):
+            result = run(ids)
+            self.assertTrue(torch.equal(result[0], query[0]))
+            self.assertEqual(result[1].count_nonzero().item(), 0)
+            pf.stage.assert_not_called()
+            pf.wait.assert_not_called()
+            pf.fused_payload.assert_called_once_with(0)
+            self.assertEqual(fused.call_args.args[1].data_ptr(), hot.data_ptr())
+            self.assertEqual(fused.call_args.args[-1], 512)
+            self.assertIs(fused.call_args.args[2], pf.fused_payload.return_value)
+            pack.assert_not_called()
+            sfa.assert_not_called()
+
+            # A late mismatch must consume the packet before the synchronous pack.
+            order = []
+            pf.wait.side_effect = lambda _: order.append("wait")
+            pack.side_effect = lambda *args: order.append("pack")
+            run(ids.clone())
+            self.assertEqual(order, ["wait", "pack"])
+            fused.assert_called_once()
+            sfa.assert_called_once()
+            fused.side_effect = RuntimeError("dispatch failed")
+            with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+                run(ids)
+            sfa.assert_called_once()
+            pf.wait.assert_called_once_with(0)
+
+        pf.layers = [(None, None, hot.clone())]
+        impl._stage_refill(pf, 0, metadata)
+        pf.stage.assert_called_once_with(0)
+        self.assertFalse(impl._defer_refill)
+
     def test_only_matching_followers_reuse_leader_selection(self):
         from contextlib import nullcontext
 
@@ -1384,7 +1463,7 @@ class TestOrderedPrefetchDispatch(TestCase):
         for mapped in (True, False):
             with self.subTest(mapped=mapped):
                 worker = Mock()
-                register = worker.add_pipelined if mapped else worker.add
+                register = worker.add_required
                 register.side_effect = [RuntimeError("registration failed"), 17]
                 storage = NS(
                     native_control=object() if mapped else None,
@@ -1465,7 +1544,7 @@ class TestOrderedPrefetchDispatch(TestCase):
             for rows in (1, 3, 16384, 16385):
                 packet = _packet_size(rows, 1, width)
                 self.assertEqual(packet % 64, 0)
-                self.assertEqual((packet - 64) // width, min(rows, 16384))
+                self.assertEqual((packet - 64) // width, rows)
 
     def test_deferred_device_buffers_back_both_owner_transports(self):
         from vllm_ascend.hisparse import cpu_prefetch
@@ -1515,11 +1594,18 @@ class TestOrderedPrefetchDispatch(TestCase):
     def test_ordered_mapped_plan_signals_once_from_the_leader_copy(self):
         from vllm_ascend.hisparse.cpu_prefetch import CpuPrefetch
 
-        storage = NS(native_control=object(), mapped_dvas=(64, 128, 256), staging=[object()] * 3, control=object())
+        storage = NS(
+            native_control=object(),
+            mapped_dvas=(64, 128, 256),
+            staging=[object()] * 3,
+            control=object(),
+            publishing=False,
+        )
         prefetch = CpuPrefetch.__new__(CpuPrefetch)
         prefetch.active = True
         prefetch.storage = storage
         prefetch.staged = [True] * 3
+        prefetch.jobs = {2: [Mock() for _ in range(3)]}
         prefetch.ticket_ids = {2: 17}
         prefetch._jobs_for = Mock()
         prefetch.start = Mock()
@@ -1550,6 +1636,7 @@ class TestOrderedPrefetchDispatch(TestCase):
             sparse_copy.assert_called_once_with(ops.host_mapping, host, hot, *views, signal=(storage.control, 64))
             prefetch.start.assert_not_called()
             prefetch._jobs_for.assert_called_once_with(2)
+            prefetch.jobs[2][-1].wait_payload.assert_called_once_with()
 
             # A later standalone refill and a snapshot-mode plan retain their own publication.
             ops.hisparse_gather_compact(host, hot, *views)
@@ -1559,6 +1646,16 @@ class TestOrderedPrefetchDispatch(TestCase):
             self.assertEqual(prefetch.start.call_args_list, [call(*views), call(*views)])
             self.assertEqual([c.kwargs for c in sparse_copy.call_args_list[1:]], [{}, {}])
             self.assertEqual(workspace.ordered.resolve.call_count, 2)
+
+            storage.native_control = object()
+            ops._resolve(workspace, args)
+            with self.assertRaisesRegex(RuntimeError, "descriptors differ"):
+                ops.hisparse_gather_compact(host, hot, source.clone(), dest, counts)
+            with self.assertRaisesRegex(RuntimeError, "unpublished"):
+                prefetch.wait_payload(0)
+            with self.assertRaisesRegex(RuntimeError, "never published"):
+                ops._resolve(workspace, args)
+            self.assertEqual(prefetch.jobs[2][-1].wait_payload.call_count, 2)
 
     def test_native_control_worker_is_closed_before_unregister_on_retry_or_finalization(self):
         events = Mock()

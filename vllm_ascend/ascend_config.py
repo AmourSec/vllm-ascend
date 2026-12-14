@@ -548,6 +548,7 @@ class AscendConfig:
             "hisparse_ordered_plan": false,
             "hisparse_cpu_prefetch": false,
             "hisparse_packed_sfa": false,
+            "hisparse_fused_refill": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -687,6 +688,7 @@ class AscendConfig:
     hisparse_cpu_prefetch: bool = False
     # Requires the matching custom operator package with PA_BSND_PACKED support.
     hisparse_packed_sfa: bool = False
+    hisparse_fused_refill: bool = False
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -783,6 +785,8 @@ class AscendConfig:
             raise ValueError("hisparse_cpu_prefetch requires hisparse_ordered_plan=True")
         if self.hisparse_packed_sfa and not self.hisparse_cpu_prefetch:
             raise ValueError("hisparse_packed_sfa requires hisparse_cpu_prefetch=True")
+        if self.hisparse_fused_refill and not self.hisparse_packed_sfa:
+            raise ValueError("hisparse_fused_refill requires hisparse_packed_sfa=True")
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.

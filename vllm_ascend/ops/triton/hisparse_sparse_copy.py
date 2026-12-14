@@ -88,7 +88,11 @@ def _sparse_copy_kernel(
         # producer's status once per program on each graph replay.
         first = 0
         end = num_rows
-        if control_ptr is None:
+        if status_ptr is None:
+            # Required packets are ordered by a stream wait. This specialization
+            # has no Host address, no readiness probe and no source selection.
+            ready = True
+        elif control_ptr is None:
             ready = tl.load(status_ptr) == 0
         else:
             # The CPU publishes 1 after the payload DMA. Every AIV may
@@ -113,19 +117,22 @@ def _sparse_copy_kernel(
                 # Source pages are dense. HMA can interleave Hot blocks from
                 # several layers, so a flattened destination would corrupt KV.
                 dst_base = (dst // block_size).to(tl.int64) * block_stride + dst % block_size * ROW_BYTES
-                base = host_ptr + src.to(tl.int64) * ROW_BYTES
-                if staging_ptr is not None:
-                    staged = ready & (ordinal < staging_rows)
-                    if staged:
-                        payload_row = ordinal.to(tl.int64)
-                        if packet_layer is not None:
-                            payload_row = payload_row * 3 + packet_layer
-                        base = staging_ptr + HEADER_BYTES + payload_row * ROW_BYTES
+                if staging_ptr is not None and status_ptr is None:
+                    base = staging_ptr + HEADER_BYTES + ordinal.to(tl.int64) * ROW_BYTES
                     if totals_ptr is not None:
-                        # Out-of-range positive source IDs produce zero-filled
-                        # Hot rows and do not read either payload.
-                        from_staging += (staged & (src < host_rows)).to(tl.int32)
-                        from_host += (~staged & (src < host_rows)).to(tl.int32)
+                        from_staging += (src < host_rows).to(tl.int32)
+                else:
+                    base = host_ptr + src.to(tl.int64) * ROW_BYTES
+                    if staging_ptr is not None:
+                        staged = ready & (ordinal < staging_rows)
+                        if staged:
+                            payload_row = ordinal.to(tl.int64)
+                            if packet_layer is not None:
+                                payload_row = payload_row * 3 + packet_layer
+                            base = staging_ptr + HEADER_BYTES + payload_row * ROW_BYTES
+                        if totals_ptr is not None:
+                            from_staging += (staged & (src < host_rows)).to(tl.int32)
+                            from_host += (~staged & (src < host_rows)).to(tl.int32)
                 payload = tl.load(base + offset, (src < host_rows) & (offset < ROW_BYTES), other=0)
                 tl.store(hot_ptr + dst_base + offset, payload, offset < ROW_BYTES)
             if staging_ptr is not None:
@@ -160,16 +167,14 @@ class HiSparseCopyKernel(AscendTritonJitKernel["HiSparseCopyKernel.CompileKey"])
         extra = getattr(vllm_config, "additional_config", None) or {}
         modes = ("host",)
         if extra.get("hisparse_cpu_prefetch", False):
-            modes += ("leader", "status", "opportunistic", "measured", "grouped", "grouped_measured")
+            modes += ("leader", "required", "required_measured")
         return self._trace_dispatch(self.dispatch)(row_bytes=_ROW_BYTES, mode=modes)
 
     def warmup_inputs(self, key: CompileKey) -> dict[str, Any]:
         leader = key.mode == "leader"
-        staged = key.mode not in ("host", "leader")
-        grouped = key.mode in ("grouped", "grouped_measured")
-        opportunistic = grouped or key.mode in ("opportunistic", "measured")
+        required = key.mode in ("required", "required_measured")
         return dict(
-            host_address=1 << 40,
+            host_address=0 if required else 1 << 40,
             hot=TritonWarmupTensor(torch.uint8),
             source=TritonWarmupTensor(torch.int32),
             destination=TritonWarmupTensor(torch.int32),
@@ -182,13 +187,13 @@ class HiSparseCopyKernel(AscendTritonJitKernel["HiSparseCopyKernel.CompileKey"])
             block_stride=128 * key.row_bytes,
             row_bytes=key.row_bytes,
             cores=1,
-            control=TritonWarmupTensor(torch.int64) if leader or opportunistic else None,
+            control=TritonWarmupTensor(torch.int64) if leader else None,
             mailbox_dva=1 << 40 if leader else 0,
-            totals=TritonWarmupTensor(torch.int64) if key.mode in ("measured", "grouped_measured") else None,
-            packet_layer=2 if grouped else None,
-            staging=TritonWarmupTensor(torch.uint8) if staged else None,
-            status=TritonWarmupTensor(torch.int64 if opportunistic else torch.int32) if staged else None,
-            staging_rows=16384 if staged else 0,
+            totals=TritonWarmupTensor(torch.int64) if key.mode == "required_measured" else None,
+            packet_layer=None,
+            staging=TritonWarmupTensor(torch.uint8) if required else None,
+            status=None,
+            staging_rows=2048 if required else 0,
         )
 
     @kernel_launcher
@@ -310,6 +315,20 @@ def scatter_prefetched(
     _launch_copy(mapping, host_cache, hot_cache, source, destination, counts, staging, status)
 
 
+def scatter_required(
+    staging: torch.Tensor,
+    host_cache: torch.Tensor,
+    hot_cache: torch.Tensor,
+    source: torch.Tensor,
+    destination: torch.Tensor,
+    counts: torch.Tensor,
+    totals: torch.Tensor | None = None,
+) -> None:
+    """Consume a fully published packet. Host cache metadata supplies only shape and dtype."""
+    _check_tensor(staging, "staging", hot_cache.device, (torch.uint8,), ndim=1)
+    _launch_copy(None, host_cache, hot_cache, source, destination, counts, staging, totals=totals)
+
+
 def scatter_opportunistic(
     staging: torch.Tensor,
     control: torch.Tensor,
@@ -363,7 +382,8 @@ def _launch_copy(
 ):
     row_bytes, block_size, hot_rows, block_stride = _cache_layout(host_cache, hot_cache)
     device = hot_cache.device
-    if not host_mapping.is_memfabric or host_mapping.device != device:
+    required = staging is not None and status is None
+    if not required and (not host_mapping.is_memfabric or host_mapping.device != device):
         raise ValueError("HiSparse ordered refill requires a MemFabric mapping on the cache NPU")
     if row_bytes not in _ROW_BYTES:
         raise ValueError(f"Unsupported packed HiSparse row width in bytes: {row_bytes}")
@@ -375,15 +395,17 @@ def _launch_copy(
         raise ValueError("HiSparse host row IDs and descriptor offsets must fit int32")
     if (not rows or not topk) and totals is None and not mailbox_dva:
         return
-    host_address = host_mapping.address_of(host_cache)
-    init_device_properties_triton()
-    cores = get_vectorcore_num()
-    if totals is not None:
-        _check_tensor(totals, "prefetch totals", device, (torch.int64,), shape=(cores, 3))
     staging_rows = 0
     if staging is not None:
         packet_row_bytes = row_bytes * (_GROUPED_LAYERS if packet_layer is not None else 1)
         staging_rows = (staging.numel() - _HEADER_BYTES) // packet_row_bytes
+        if required and staging_rows < rows * topk:
+            raise ValueError("Required HiSparse staging must fit the entire plan")
+    host_address = 0 if required else host_mapping.address_of(host_cache)
+    init_device_properties_triton()
+    cores = get_vectorcore_num()
+    if totals is not None:
+        _check_tensor(totals, "prefetch totals", device, (torch.int64,), shape=(cores, 3))
     _SPARSE_COPY(
         host_address,
         hot_cache.view(torch.uint8),

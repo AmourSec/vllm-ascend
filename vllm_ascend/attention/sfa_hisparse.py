@@ -249,6 +249,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
     _ordered_qli: bool = False
     _packed_sfa: bool = False
+    _fused_refill: bool = False
+    _defer_refill: bool = False
     _observe_plan = None
     _pending_pack: _PendingPack | None = None
 
@@ -286,6 +288,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         self._packed_sfa = get_ascend_config().hisparse_packed_sfa and not self._is_mtp_layer
+        self._fused_refill = self._packed_sfa and get_ascend_config().hisparse_fused_refill
         self._ordered_qli = (
             get_ascend_config().hisparse_ordered_plan
             and self.has_indexer
@@ -503,13 +506,55 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 prefetch.attention_rows = None
         elif attn_metadata is not None and not attn_metadata.num_prefills and attn_metadata.num_decode_tokens:
             if prefetch is not None and prefetch.active and ops.follower is not None:
-                prefetch.stage(ops.follower)
+                self._stage_refill(prefetch, ops.follower, attn_metadata)
         try:
-            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+            result = super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
+            if self._defer_refill:
+                # A padded follower can skip attention. Its Hot state must
+                # still reflect the leader's plan before the next decode.
+                prefetch.wait(ops.follower)
+            return result
         finally:
+            self._defer_refill = False
             # Drain a submitted pack even if this forward skipped attention.
             if self._pending_pack is not None:
                 self._join_attention_pack()
+
+    def _stage_refill(self, pf, layer, metadata):
+        """Keep ordinary refills overlapped with QKV unless SFA can own the Hot write."""
+        self._defer_refill = False
+        if (
+            self._fused_refill
+            and layer == self.index_group_index - 1
+            and pf.totals is None
+            and pf.storage.native_control is not None
+            and pf.attention_rows is not None
+            and pf.pending is not None
+            and not self.pcp_enabled
+        ):
+            cache = self.index_group.physical_kv_cache(self.index_group_index)
+            hot = pf.layers[layer][2]
+            _, destination, counts = pf.pending
+            rows = metadata.num_decode_tokens
+            # An HMA view starts at this layer's first page, but consecutive
+            # logical Hot pages may be several physical pages apart.
+            self._defer_refill = (
+                self._can_read_packed(cache, pf.attention_rows)
+                and pf.attention_rows.ordered.size(0) == rows
+                and hot.data_ptr() == cache.data_ptr()
+                and hot.dtype == cache.dtype
+                and hot.shape[1:] == (128, 576)
+                and hot.stride()[1:] == (576, 1)
+                and hot.stride(0) >= 128 * 576
+                and hot.stride(0) % (128 * 576) == 0
+                and (hot.size(0) - 1) * hot.stride(0) + 128 * 576 <= cache.numel()
+                and destination.shape == (rows, 2048)
+                and counts.shape == (rows,)
+                and destination.is_contiguous()
+                and counts.is_contiguous()
+            )
+        if not self._defer_refill:
+            pf.stage(layer)
 
     def _can_read_packed(self, cache, selection):
         """Check graph-static properties before skipping the side-stream pack."""
@@ -549,7 +594,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or pf.storage.native_control is None
             or pf.attention_rows is None
             or ops.follower is None
-            or not pf.staged[ops.follower]
+            or not (pf.staged[ops.follower] or self._defer_refill)
         ):
             return
         selection = pf.attention_rows
@@ -562,6 +607,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # The main stream writes current KV and joins the layer's historical
             # refill via prefetch.wait before consuming this selection.
             self._pending_pack = _PendingPack(None, selection, cache, latent[:count], rope[:count])
+            return
+        if self._defer_refill:
+            # A mismatched selection must join a separate refill before packing.
             return
         stream = pf.storage.stream
         # The same stream has already enqueued this layer's historical refill.
@@ -732,6 +780,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         lengths=None,
         prefetch=None,
     ):
+        """Join the prepared selection and any required refill before reading physical KV."""
         if self.enable_sparse_sfa_c8:
             return self._c8_physical_attention(
                 query,
@@ -773,6 +822,35 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     packed_kv = packed_cache.unsqueeze(2)
             if self.index_group_index == len(prefetch.staged):
                 prefetch.attention_rows = None
+        if self._defer_refill:
+            layer = self.index_group_index - 1
+            self._defer_refill = False
+            if packed_kv is not None:
+                # One whole decode chunk, with no outstanding side-stream pack.
+                # After dispatch the operator owns the Hot mutation. Never
+                # retry a failed operator with partially updated pages.
+                _, destination, counts = prefetch.pending
+                stride_rows = prefetch.layers[layer][2].stride(0) // 576
+                bounded = shared.bounded if shared.bounded is not None else shared.lengths.clamp_min(1)
+                result = torch.ops._C_ascend.hisparse_scatter_sfa(
+                    query,
+                    packed_kv,
+                    prefetch.fused_payload(layer),
+                    shared.ordered.unsqueeze(1),
+                    destination,
+                    counts,
+                    query_ends[:rows],
+                    bounded,
+                    query_rope,
+                    self.scale,
+                    stride_rows,
+                )
+                empty = shared.empty if shared.empty is not None else shared.lengths == 0
+                cache_ops.clear_empty_attention(result, shared.lengths, empty)
+                return result
+            # Q, RoPE, or the physical selection changed after staging. A
+            # separate scatter still waits for the very same CPU packet.
+            prefetch.wait(layer)
         positions = indices.view(1, -1).to(torch.float32) if shared is None else None
         outputs = []
         for start in range(0, query.shape[0], _ATTENTION_CHUNK_ROWS):
@@ -987,7 +1065,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             prefetch = getattr(ops, "prefetch", None)
             if prefetch is not None and (not prefetch.active or metadata.num_prefills):
                 prefetch = None
-            if prefetch is not None and ops.follower is not None:
+            if prefetch is not None and ops.follower is not None and not self._defer_refill:
                 prefetch.wait(ops.follower)
             lengths = None
             if self.enable_sparse_sfa_c8:

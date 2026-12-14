@@ -106,6 +106,15 @@ aclnnStatus aclnnSparseFlashAttentionVllmGetWorkspaceSize(
     uint64_t *workspaceSize,
     aclOpExecutor **executor)
 {
+    if (layoutKvOptional != nullptr && std::strcmp(layoutKvOptional, "PA_BSND_SCATTER") == 0) {
+        // AutoContiguous must never materialize a copy of the mutable Hot cache.
+        if (key == nullptr || value == nullptr || keyRopeOptional == nullptr || blockTableOptional == nullptr ||
+            !op::IsContiguous(key) || !op::IsContiguous(value) || !op::IsContiguous(keyRopeOptional) ||
+            !op::IsContiguous(blockTableOptional)) {
+            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "PA_BSND_SCATTER requires contiguous cache, payload, counts and destinations.");
+            return ACLNN_ERR_PARAM_INVALID;
+        }
+    }
     if (layoutKvOptional != nullptr && std::strcmp(layoutKvOptional, "PA_BSND_PACKED") == 0) {
         // Reject strided aliases before AutoContiguous can materialize an entire cache.
         // All three arguments represent the same packed MLA storage. Vec0 reads key only.

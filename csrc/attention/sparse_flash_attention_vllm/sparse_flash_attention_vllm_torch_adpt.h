@@ -90,7 +90,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> construct_sparse_flash_attention_
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention(
+static std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention_impl(
     const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
     const at::Tensor &sparse_indices, double scale_value,
     const c10::optional<at::Tensor> &block_table,
@@ -100,7 +100,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention(
     const c10::optional<at::Tensor> &key_rope, int64_t sparse_block_size,
     c10::string_view layout_query, c10::string_view layout_kv,
     int64_t sparse_mode, int64_t pre_tokens, int64_t next_tokens,
-    int64_t attention_mode, bool return_softmax_lse)
+    int64_t attention_mode, bool return_softmax_lse, bool allow_scatter)
 {
     TORCH_CHECK(query.numel() > 0, "Tensor query is empty.");
     TORCH_CHECK(key.numel() > 0, "Tensor key is empty.");
@@ -109,6 +109,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention(
 
     std::string layout_query_str = std::string(layout_query);
     std::string layout_kv_str = std::string(layout_kv);
+    TORCH_CHECK((layout_kv_str == "PA_BSND_SCATTER") == allow_scatter,
+                "PA_BSND_SCATTER requires the mutable Hot cache operator.");
 
     auto sparse_flash_attention_output =
         construct_sparse_flash_attention_output_tensor(
@@ -146,6 +148,63 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention(
         softmax_sum);
     return std::tuple<at::Tensor, at::Tensor, at::Tensor>(
         attention_output, softmax_max, softmax_sum);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_sparse_flash_attention(
+    const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
+    const at::Tensor &sparse_indices, double scale_value,
+    const c10::optional<at::Tensor> &block_table,
+    const c10::optional<at::Tensor> &actual_seq_lengths_query,
+    const c10::optional<at::Tensor> &actual_seq_lengths_kv,
+    const c10::optional<at::Tensor> &query_rope,
+    const c10::optional<at::Tensor> &key_rope, int64_t sparse_block_size,
+    c10::string_view layout_query, c10::string_view layout_kv,
+    int64_t sparse_mode, int64_t pre_tokens, int64_t next_tokens,
+    int64_t attention_mode, bool return_softmax_lse)
+{
+    return npu_sparse_flash_attention_impl(
+        query, key, value, sparse_indices, scale_value, block_table, actual_seq_lengths_query,
+        actual_seq_lengths_kv, query_rope, key_rope, sparse_block_size, layout_query, layout_kv,
+        sparse_mode, pre_tokens, next_tokens, attention_mode, return_softmax_lse, false);
+}
+
+at::Tensor hisparse_scatter_sfa(
+    const at::Tensor &query, const at::Tensor &hot, const at::Tensor &payload,
+    const at::Tensor &sparse_indices, const at::Tensor &destinations, const at::Tensor &counts,
+    const at::Tensor &query_ends, const at::Tensor &lengths, const at::Tensor &query_rope,
+    double scale_value, int64_t stride_rows)
+{
+    TORCH_CHECK(query.dim() == 3 && query.size(2) == 512 && query.scalar_type() == at::kBFloat16,
+                "Expected BF16 HiSparse query [rows,heads,512]");
+    const auto rows = query.size(0);
+    TORCH_CHECK(rows > 0 && rows <= INT32_MAX / 2048 && stride_rows >= 128 &&
+                stride_rows <= INT32_MAX && stride_rows % 128 == 0, "Invalid HiSparse row count or Hot stride");
+    for (const auto *t : {&query, &payload, &sparse_indices, &destinations, &counts,
+                          &query_ends, &lengths, &query_rope}) {
+        TORCH_CHECK(t->device() == hot.device() && !hot.is_alias_of(*t),
+                    "HiSparse inputs must be on the cache device and cannot alias the mutable Hot cache");
+    }
+    TORCH_CHECK(hot.scalar_type() == at::kBFloat16 && hot.is_contiguous() && hot.dim() == 4 &&
+                hot.size(0) > 0 && hot.size(0) <= INT32_MAX / 128 && hot.size(1) == 128 &&
+                hot.size(2) == 1 && hot.size(3) == 576, "Expected dense BF16 Hot [pages,128,1,576]");
+    TORCH_CHECK(payload.scalar_type() == at::kBFloat16 && payload.is_contiguous() && payload.dim() == 4 &&
+                payload.size(0) >= rows * 2048 && payload.size(0) <= INT32_MAX && payload.size(1) == 1 &&
+                payload.size(2) == 1 && payload.size(3) == 576, "Expected full BF16 payload [capacity,1,1,576]");
+    TORCH_CHECK(query_rope.scalar_type() == at::kBFloat16 &&
+                query_rope.sizes() == at::IntArrayRef({rows, query.size(1), 64}), "Invalid HiSparse query RoPE");
+    for (const auto *t : {&sparse_indices, &destinations, &counts, &query_ends, &lengths}) {
+        TORCH_CHECK(t->scalar_type() == at::kInt && t->is_contiguous(), "Expected dense int32 HiSparse descriptors");
+    }
+    TORCH_CHECK(sparse_indices.sizes() == at::IntArrayRef({rows, 1, 2048}) &&
+                destinations.sizes() == at::IntArrayRef({rows, 2048}) && counts.sizes() == at::IntArrayRef({rows}) &&
+                query_ends.sizes() == counts.sizes() && lengths.sizes() == counts.sizes(),
+                "Invalid HiSparse scatter plan or sequence lengths");
+    // The existing ACLNN schema carries counts through its BF16 key_rope slot.
+    // This view preserves every int32 bit and does not enqueue a conversion.
+    auto counts_view = counts.view(at::kBFloat16).view({rows, 1, 1, 2});
+    return std::get<0>(npu_sparse_flash_attention_impl(
+        query, hot, payload, sparse_indices, scale_value, destinations, query_ends, lengths,
+        query_rope, counts_view, 1, "TND", "PA_BSND_SCATTER", 3, stride_rows, INT64_MAX, 2, false, true));
 }
 }  // namespace vllm_ascend
 
