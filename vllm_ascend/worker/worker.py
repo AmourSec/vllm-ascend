@@ -1103,12 +1103,13 @@ class NPUWorker(GPUWorker):
             logger.info("Compile and warming up model for size %d", size)
             self.model_runner._dummy_run(size)
 
-        from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup
+        from vllm_ascend.model_executor.warmup.kernel_warmup import kernel_warmup, warmup_hisparse_mtp
 
         kernel_warmup(self)
 
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
+            warmup_hisparse_mtp(self)
             npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.

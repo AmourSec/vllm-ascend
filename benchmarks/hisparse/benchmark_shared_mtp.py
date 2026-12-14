@@ -145,6 +145,7 @@ def main():
     parser.add_argument("results", type=Path)
     parser.add_argument("--line", type=int, default=20)
     parser.add_argument("--mtp", type=int, choices=(0, 4, 5, 6, 7), required=True)
+    parser.add_argument("--draft-graph", action="store_true", help="Enable ACL graph replay for the MTP drafter")
     parser.add_argument("--stage", choices=("native", "s1", "s2", "s3"), required=True)
     parser.add_argument(
         "--measure-consumption", action="store_true", help="Count staging and MTE rows in each s3 follower kernel"
@@ -156,6 +157,8 @@ def main():
         help="Run only one small batch with a smaller fixed device pool to exercise H2D",
     )
     cli = parser.parse_args()
+    if cli.draft_graph and not cli.mtp:
+        parser.error("--draft-graph requires --mtp > 0")
     if cli.measure_consumption and cli.stage != "s3":
         parser.error("--measure-consumption requires --stage s3")
     if not cli.mtp and cli.pressure_batch:
@@ -192,7 +195,13 @@ def main():
     ordered = cli.stage != "native"
     prefetch = cli.stage == "s3"
     args = SimpleNamespace(
-        **work, batch=max(batches), ordered=ordered, cpu_prefetch=prefetch, verify_copy=False, profile_dir=None
+        **work,
+        batch=max(batches),
+        ordered=ordered,
+        cpu_prefetch=prefetch,
+        draft_graph=cli.draft_graph,
+        verify_copy=False,
+        profile_dir=None,
     )
     args.model = cli.model
     options = engine_options(args)
@@ -241,6 +250,7 @@ def main():
                 print("CPU prefetch reported unsuccessful payloads", counters, flush=True)
             report = dict(
                 ordered=ordered,
+                draft_graph=cli.draft_graph,
                 cpu_prefetch=prefetch,
                 measure_consumption=cli.measure_consumption,
                 workload=dict(work, batch=batch, prompt_sha256=digest(json.dumps([ids] * batch).encode())),

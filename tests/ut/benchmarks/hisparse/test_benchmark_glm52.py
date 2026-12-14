@@ -82,6 +82,34 @@ class TestGlm52Benchmark(unittest.TestCase):
             ):
                 main()
 
+    def test_draft_graph_changes_only_speculator_execution(self):
+        main = _SCRIPT["main"]
+        argv = ["bench", "run", "model", "out.json", "--ordered", "--cpu-prefetch", "--batch", "16", "--mtp", "7"]
+        run = Mock()
+        with patch.dict(main.__globals__, run=run), patch("sys.argv", argv):
+            main()
+            eager = _SCRIPT["engine_options"](run.call_args.args[0])
+            argv.append("--draft-graph")
+            main()
+            graph = _SCRIPT["engine_options"](run.call_args.args[0])
+        self.assertTrue(eager["speculative_config"]["enforce_eager"])
+        self.assertFalse(graph["speculative_config"]["enforce_eager"])
+        eager["speculative_config"]["enforce_eager"] = False
+        self.assertEqual(graph, eager)
+
+    def test_draft_graph_requires_mtp_and_target_graphs(self):
+        main = _SCRIPT["main"]
+        argv = ["bench", "run", "model", "out.json", "--draft-graph"]
+        for extra in ([], ["--mtp", "7", "--eager"]):
+            with (
+                self.subTest(extra=extra),
+                patch.dict(main.__globals__, run=Mock()),
+                patch("sys.argv", argv + extra),
+                patch("sys.stderr", new_callable=io.StringIO),
+                self.assertRaises(SystemExit),
+            ):
+                main()
+
     def test_synthetic_acceptance_requires_a_partial_prefix_and_copy_audit(self):
         main = _SCRIPT["main"]
         argv = ["b", "run", "model", "out.json", "--ordered", "--audit-accepted-drafts"]

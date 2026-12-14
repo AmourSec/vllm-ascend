@@ -24,8 +24,10 @@ kernel/key pair once, before ACL graph capture.
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
+import torch
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
@@ -193,6 +195,45 @@ def _prune_unlaunchable_registrations(registry) -> int:
     for kernel in pruned:
         del registry._registrations[kernel]
     return len(pruned)
+
+
+def warmup_hisparse_mtp(worker: NPUWorker) -> None:
+    """Warm up the single-rank V2 eager MTP path before target graph capture."""
+    from vllm_ascend.worker.v2.spec_decode import is_glm_hisparse_mtp_decode
+
+    config = worker.vllm_config
+    if not HAS_TRITON or not is_glm_hisparse_mtp_decode(config):
+        return
+    spec = config.speculative_config
+    if spec is None or not spec.enforce_eager or config.parallel_config.world_size_across_dp != 1:
+        return
+    if not getattr(getattr(config, "kernel_config", None), "enable_jit_warmup", True):
+        return
+    # V2 sample and draft kernels are outside the Ascend JIT registry. The
+    # extra forwards need activation space on top of the weights and KV pool.
+    # Keep the RC1 lazy path on devices below upstream's headroom threshold.
+    if torch.npu.mem_get_info()[0] < 16 << 30:
+        logger.info("Skipping V2 HiSparse MTP warmup with less than 16 GiB free.")
+        return
+
+    from vllm.v1.worker.gpu.warmup import warmup_kernels
+
+    runner = worker.model_runner
+    eplb = getattr(runner, "eplb", None)
+    logger.info("Warming up V2 prefill/decode Triton kernels for HiSparse MTP.")
+    try:
+        torch.npu.empty_cache()
+        with eplb.suppress() if eplb is not None else nullcontext():
+            warmup_kernels(runner, worker.execute_model, worker.sample_tokens)
+    except torch.OutOfMemoryError:
+        logger.warning("Skipping V2 HiSparse MTP warmup after OOM. Kernels will compile on first use.")
+    finally:
+        torch.npu.empty_cache()
+        # Core can leave synthetic requests registered in the live slot pool.
+        states = runner.req_states
+        for req_id in list(states.req_id_to_index):
+            if req_id.startswith(("_warmup", "_context_warmup", "_v2_mixed_warmup")):
+                states.remove_request(req_id)
 
 
 def kernel_warmup(worker: NPUWorker) -> None:

@@ -11,6 +11,7 @@
 
 Use the same options on both runs, e.g. --tp 4 --mtp 3 --batch 4 --input-len 40000.
 The default captures FULL_DECODE_ONLY. Add --eager to disable graph capture.
+For MTP, add --draft-graph to capture the draft model as well.
 For multi-request comparisons use --in-process to submit the entire batch
 before the first scheduler step. The default process can start prefill
 while the caller is still enqueueing requests.
@@ -101,7 +102,7 @@ def engine_options(args):
             "method": "mtp",
             "num_speculative_tokens": args.mtp,
             "quantization": "ascend",
-            "enforce_eager": True,
+            "enforce_eager": not getattr(args, "draft_graph", False),
         }
         if hasattr(args, "audit_accepted_drafts"):
             accepted = args.audit_accepted_drafts
@@ -627,6 +628,7 @@ def run(args):
         "command",
         "ordered",
         "cpu_prefetch",
+        "draft_graph",
         "packed_sfa",
         "fused_refill",
         "qkv_refill",
@@ -701,6 +703,7 @@ def run(args):
         summary = summarize([sample for item in runs for sample in item["steps"]], args.batch)
     report = dict(
         ordered=args.ordered,
+        draft_graph=args.draft_graph,
         cpu_prefetch=args.cpu_prefetch,
         packed_sfa=getattr(args, "packed_sfa", False),
         fused_refill=getattr(args, "fused_refill", False),
@@ -776,6 +779,7 @@ def main():
     )
     bench.add_argument("--profile-dir", type=Path, help="Capture four steady decode steps per run on TP1 in-process")
     bench.add_argument("--eager", action="store_true")
+    bench.add_argument("--draft-graph", action="store_true", help="Enable ACL graph replay for the MTP drafter")
     bench.add_argument("--in-process", action="store_true", help="Start scheduling only after all requests arrive")
     bench.add_argument("--tp", type=int, choices=(1, 4), default=1)
     bench.add_argument("--mtp", type=int, choices=range(8), default=0, help="Number of speculative draft tokens")
@@ -798,6 +802,8 @@ def main():
     check.add_argument("--max-tpot-ratio", type=float, help="Fail if ordered TPOT / baseline TPOT exceeds this value")
     args = parser.parse_args()
     if args.command == "run":
+        if args.draft_graph and (not args.mtp or args.eager):
+            bench.error("--draft-graph requires --mtp > 0 and is incompatible with --eager")
         if hasattr(args, "audit_accepted_drafts") and (
             not args.verify_copy or not 0 < args.audit_accepted_drafts < args.mtp
         ):

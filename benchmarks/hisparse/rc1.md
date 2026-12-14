@@ -1,9 +1,9 @@
 # GLM-5.2 HiSparse 在 v0.34.0rc1 上的迁移
 
-**功能回归通过，跨版本性能有风险。** 在下述同卡测试中，相比原 main 开发线，
-RC1 迁移分支的 18 层 B16 时延增加 6.45%，11 层 MTP=7 的 B8 和 B16
-时延增加约 51%。在同一套 RC1 环境内切换有序 Plan 和 CPU 预取，没有复现
-同等幅度的差距。各组基线、计时窗口和限制见下文。
+**11 层 MTP=7 的 B8、B16 已恢复性能。** 单卡默认 eager 草稿增加了捕图前预热。
+进一步降低时延可加 `--draft-graph`。下文保留了最初草稿 eager 路径慢约 51% 的数据。
+[原生基线、单变量对照和修复后的数据](mtp7-rc1.md)单独记录。
+18 层关闭 MTP 的 B16 时延增加 6.45%，不在这次草稿优化的范围内。
 
 分支 `br_wzj_hisparse-034rc1` 直接从 vllm-ascend 标签 `v0.34.0rc1`
 （`f76408ca5`）创建。迁移范围为原开发线 `5856681b9..b68ad2a59`
@@ -47,7 +47,9 @@ HiSparseConnector 的 memfabric 后端。复现独立回填时，可在启用 Hi
 SFA 融合回填需要打开 `hisparse_fused_refill` 并保持 QKV 为 `"off"`。
 测试 QKV 回填时保持 `hisparse_fused_refill=false`，把 `hisparse_qkv_refill`
 改成 `"projection"` 或 `"split"`。完整引擎参数见
-[`engine_options`](benchmark_glm52.py)。MTP=4–7 的验证宽度是 5–8，
+[`engine_options`](benchmark_glm52.py)。MTP=7 草稿图使用 `FULL_DECODE_ONLY`，
+目标和草稿两处的 `enforce_eager` 都设为 `false`。下方命令仍使用 eager 草稿，
+原始数据采集于预热修复之前。MTP=4–7 的验证宽度是 5–8，
 每个请求的 Hot 区设置为 16,384 行。
 
 ## 验证口径
@@ -184,8 +186,8 @@ B16 在此复测中存在时延回退。
 | B16 | 50.11 | 75.90 | +51.46% |
 
 在这一组配对中，B8 两侧跟随层的 H2D 都是 0 行，B16 分别为 526,896 行和
-525,822 行。仅凭 H2D 行数无法解释 B8、B16 的时延变化。保留该差异作为迁移
-风险，仍需区分 Core、PyTorch、NPU 运行时和插件各自的影响。
+525,822 行。仅凭 H2D 行数无法解释 B8、B16 的时延变化。
+后续的[同卡拆分验证](mtp7-rc1.md)将主要差距定位到了插件的多步草稿路径。
 
 ### 固定 RC1 软件栈，切换有序 Plan 和 CPU 预取
 

@@ -22,7 +22,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from vllm.config import CompilationMode, VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 if TYPE_CHECKING:
@@ -65,6 +65,18 @@ _UPSTREAM_TO_ASCEND_SPECULATOR: dict[str, str] = {
 }
 
 
+def is_glm_hisparse_mtp_decode(config: VllmConfig) -> bool:
+    attention = getattr(config, "attention_config", None)
+    spec = getattr(config, "speculative_config", None)
+    return (
+        spec is not None
+        and spec.method == "mtp"
+        and getattr(attention, "hisparse_config", None) is not None
+        and config.model_config.hf_text_config.model_type == "glm_moe_dsa"
+        and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    )
+
+
 def init_speculator(
     vllm_config: VllmConfig,
     device: torch.device,
@@ -73,7 +85,10 @@ def init_speculator(
     """Build the Ascend or upstream MRV2 speculator selected by vllm_config."""
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
-    if speculative_config.enforce_eager:
+    # Compiling the GLM HiSparse MTP head changes later greedy drafts on
+    # Ascend. Capture the eager operators in the draft ACL graphs instead.
+    # Keep the target compilation and the draft replay grid independent.
+    if speculative_config.enforce_eager or is_glm_hisparse_mtp_decode(vllm_config):
         vllm_config = copy.copy(vllm_config)
         vllm_config.compilation_config = copy.copy(vllm_config.compilation_config)
         vllm_config.compilation_config.mode = CompilationMode.NONE

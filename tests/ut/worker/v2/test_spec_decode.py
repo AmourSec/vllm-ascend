@@ -87,13 +87,27 @@ def test_init_speculator_ngram_requires_request_state():
         init_speculator(_make_config("ngram_gpu", NgramSpeculatorConfig.speculator_class), torch.device("cpu"))
 
 
-@pytest.mark.parametrize("enforce_eager", [True, False, None])
-def test_draft_compilation_config_respects_enforce_eager(monkeypatch, enforce_eager):
+@pytest.mark.parametrize(
+    "enforce_eager,model_type,hisparse,mode,compile_draft",
+    [
+        (True, "glm_moe_dsa", False, CUDAGraphMode.FULL_DECODE_ONLY, False),
+        (False, "glm_moe_dsa", False, CUDAGraphMode.FULL_DECODE_ONLY, True),
+        (None, "glm_moe_dsa", False, CUDAGraphMode.FULL_DECODE_ONLY, True),
+        (False, "glm_moe_dsa", True, CUDAGraphMode.FULL_DECODE_ONLY, False),
+        (False, "deepseek_v32", True, CUDAGraphMode.FULL_DECODE_ONLY, True),
+        (False, "glm_moe_dsa", True, CUDAGraphMode.PIECEWISE, True),
+    ],
+)
+def test_draft_compilation_keeps_target_and_graph_settings(
+    monkeypatch, enforce_eager, model_type, hisparse, mode, compile_draft
+):
     config = _make_config("mtp", MTPSpeculatorConfig.speculator_class)
+    config.attention_config = SimpleNamespace(hisparse_config={} if hisparse else None)
+    config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))
     config.speculative_config.enforce_eager = enforce_eager
     config.compilation_config = CompilationConfig(
         mode=CompilationMode.VLLM_COMPILE,
-        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        cudagraph_mode=mode,
         cudagraph_capture_sizes=[6, 12, 24],
         max_cudagraph_capture_size=24,
     )
@@ -108,14 +122,15 @@ def test_draft_compilation_config_respects_enforce_eager(monkeypatch, enforce_ea
 
     draft_config = speculator_cls.call_args.args[0]
     draft_compilation = draft_config.compilation_config
-    if enforce_eager:
+    assert draft_config.speculative_config.enforce_eager is enforce_eager
+    if not compile_draft:
         assert draft_config is not config
         assert draft_compilation.mode == CompilationMode.NONE
     else:
         assert draft_config is config
     assert config.compilation_config is target_compilation
     assert target_compilation.mode == CompilationMode.VLLM_COMPILE
-    assert draft_compilation.cudagraph_mode == target_compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    assert draft_compilation.cudagraph_mode == target_compilation.cudagraph_mode == mode
     assert draft_compilation.cudagraph_capture_sizes == target_compilation.cudagraph_capture_sizes == [6, 12, 24]
     assert draft_compilation.static_forward_context is target_compilation.static_forward_context
     assert draft_compilation.static_all_moe_layers is target_compilation.static_all_moe_layers

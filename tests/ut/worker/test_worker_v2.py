@@ -54,6 +54,50 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     assert events == expected
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["eager", "graph", "disabled", "no_triton", "parallel", "low_memory", "oom", "error", "no_spec"],
+)
+def test_hisparse_eager_draft_warmup(case):
+    from vllm_ascend.model_executor.warmup.kernel_warmup import warmup_hisparse_mtp
+
+    config = SimpleNamespace(
+        speculative_config=None if case == "no_spec" else SimpleNamespace(method="mtp", enforce_eager=case != "graph"),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        attention_config=SimpleNamespace(hisparse_config={}),
+        parallel_config=SimpleNamespace(world_size_across_dp=2 if case == "parallel" else 1),
+        kernel_config=SimpleNamespace(enable_jit_warmup=case != "disabled"),
+    )
+    worker = MagicMock(vllm_config=config)
+    runner = worker.model_runner
+    runner.req_states.req_id_to_index = {"_warmup_0_": 0, "live": 1}
+    free = (15 if case == "low_memory" else 24) << 30
+    with (
+        patch("vllm_ascend.model_executor.warmup.kernel_warmup.HAS_TRITON", case != "no_triton"),
+        patch("torch.npu.mem_get_info", return_value=(free, 96 << 30)),
+        patch("torch.npu.empty_cache") as clear,
+        patch("vllm.v1.worker.gpu.warmup.warmup_kernels") as warmup,
+    ):
+        if case == "error":
+            warmup.side_effect = RuntimeError("bad kernel")
+            with pytest.raises(RuntimeError, match="bad kernel"):
+                warmup_hisparse_mtp(worker)
+        else:
+            if case == "oom":
+                warmup.side_effect = torch.OutOfMemoryError()
+            warmup_hisparse_mtp(worker)
+    if case in ("eager", "oom", "error"):
+        warmup.assert_called_once_with(runner, worker.execute_model, worker.sample_tokens)
+        runner.eplb.suppress.assert_called_once()
+        runner.req_states.remove_request.assert_called_once_with("_warmup_0_")
+        assert clear.call_count == 2
+    else:
+        warmup.assert_not_called()
+        clear.assert_not_called()
+        runner.req_states.remove_request.assert_not_called()
+
+
 def test_triton_warmup_failure_prevents_capture():
     from vllm_ascend.worker.worker import NPUWorker
 
