@@ -101,7 +101,7 @@ class TestGlm52Benchmark(unittest.TestCase):
                 main()
             self.assertIn("--audit-accepted-drafts requires", stderr.getvalue())
 
-    def test_synthetic_audit_records_actual_steps_counters_and_terminal_truncation(self):
+    def _run_synthetic_audit(self, **extra_counters):
         main = _SCRIPT["main"]
         vllm = Mock()
         vllm.SamplingParams.side_effect = lambda **kwargs: SimpleNamespace(**kwargs)
@@ -115,7 +115,7 @@ class TestGlm52Benchmark(unittest.TestCase):
             [SimpleNamespace(request_id="bench-0", outputs=[SimpleNamespace(token_ids=[1] * n)], finished=n == 11)]
             for n in (1, 5, 9, 11)
         ]
-        values = {"num_drafts": 3, "num_draft_tokens": 12, "num_verified_tokens": 12, "num_accepted_tokens": 9}
+        values = {"num_drafts": 3, "num_draft_tokens": 12, "num_accepted_tokens": 9, **extra_counters}
         model.get_metrics.return_value = [
             SimpleNamespace(name=f"vllm:spec_decode_{name}", value=n) for name, n in values.items()
         ]
@@ -132,7 +132,14 @@ class TestGlm52Benchmark(unittest.TestCase):
             ):
                 main()
             report = json.loads(path.read_text())
-        spec = vllm.LLM.call_args.kwargs["speculative_config"]
+        return vllm.LLM.call_args.kwargs["speculative_config"], report
+
+    def test_synthetic_audit_rejects_malformed_verification_counter(self):
+        with self.assertRaisesRegex(ValueError, "num_verified_tokens"):
+            self._run_synthetic_audit(num_verified_tokens=None)
+
+    def test_synthetic_audit_records_actual_steps_counters_and_terminal_truncation(self):
+        spec, report = self._run_synthetic_audit(num_verified_tokens=12)
         for config in (spec, report["workload"]):
             self.assertEqual(config["rejection_sample_method"], "synthetic")
             self.assertEqual(config["synthetic_acceptance_rates"], [1, 1, 1, 0])
@@ -145,6 +152,8 @@ class TestGlm52Benchmark(unittest.TestCase):
             ("num_drafts", 2),
             ("num_draft_tokens", 11),
             ("num_verified_tokens", None),
+            ("num_verified_tokens", 9),
+            ("num_verified_tokens", 13),
             ("num_accepted_tokens", 0),
             ("num_accepted_tokens", 6),
             ("num_accepted_tokens", 10),
@@ -153,6 +162,23 @@ class TestGlm52Benchmark(unittest.TestCase):
                 validate(args, report["runs"], {**report["counters"], f"vllm:spec_decode_{key}": wrong})
         with self.assertRaisesRegex(ValueError, "decode emissions"):
             validate(args, [{"decode_emitted_tokens": [1, 4, 2]}], report["counters"])
+
+    def test_synthetic_audit_checks_partial_acceptance_with_core_034_counters(self):
+        validate = _SCRIPT["_check_audit_acceptance"]
+        args = SimpleNamespace(mtp=4, audit_accepted_drafts=3, batch=1)
+        _, report = self._run_synthetic_audit()
+        counters, runs = report["counters"], report["runs"]
+        self.assertNotIn("vllm:spec_decode_num_verified_tokens", counters)
+        for key, wrong in (
+            ("num_draft_tokens", 9),  # No rejected drafts.
+            ("num_draft_tokens", 13),  # More than three four-token drafts.
+            ("num_accepted_tokens", 6),  # The observed output requires at least seven.
+            ("num_accepted_tokens", 10),  # More than three accepted per draft.
+        ):
+            with self.subTest(key=key, wrong=wrong), self.assertRaises(ValueError):
+                validate(args, runs, {**counters, f"vllm:spec_decode_{key}": wrong})
+        with self.assertRaisesRegex(ValueError, "decode emissions"):
+            validate(args, [{"decode_emitted_tokens": [3, 4, 2]}], counters)
 
     def test_profile_captures_four_full_steps_after_warmup_and_stops_on_error(self):
         for fail in (False, True):

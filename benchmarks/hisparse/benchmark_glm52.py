@@ -575,14 +575,22 @@ def summarize(samples, batch):
 
 
 def _check_audit_acceptance(args, runs, counters):
-    names = ("num_drafts", "num_draft_tokens", "num_verified_tokens", "num_accepted_tokens")
-    metrics = [counters.get(f"vllm:spec_decode_{name}") for name in names]
-    if any(not isinstance(n, (int, float)) or not math.isfinite(n) or n != int(n) for n in metrics):
-        raise ValueError(f"Missing or invalid speculative decoding counters: {dict(zip(names, metrics))}")
-    drafts, proposed, verified, accepted = metrics
+    names = ("num_drafts", "num_draft_tokens", "num_accepted_tokens")
+    metrics = {name: counters.get(f"vllm:spec_decode_{name}") for name in names}
+    # Core 0.34 reports scheduled draft tokens and accepted tokens. Check
+    # the separate verification count only when the engine publishes it.
+    if "vllm:spec_decode_num_verified_tokens" in counters:
+        metrics["num_verified_tokens"] = counters["vllm:spec_decode_num_verified_tokens"]
+    if any(not isinstance(n, (int, float)) or not math.isfinite(n) or n != int(n) for n in metrics.values()):
+        raise ValueError(f"Missing or invalid speculative decoding counters: {metrics}")
+    drafts, proposed, accepted = (metrics[name] for name in names)
     prefix = args.audit_accepted_drafts
-    if not (0 < accepted < verified <= proposed <= drafts * args.mtp and accepted <= drafts * prefix):
-        raise ValueError(f"Unexpected speculative decoding counters: {dict(zip(names, metrics))}")
+    if not (
+        0 < accepted < proposed <= drafts * args.mtp
+        and accepted <= drafts * prefix
+        and ("num_verified_tokens" not in metrics or accepted < metrics["num_verified_tokens"] <= proposed)
+    ):
+        raise ValueError(f"Unexpected speculative decoding counters: {metrics}")
     full_step = args.batch * (prefix + 1)
     observed_accepted = 0
     for run in runs:
@@ -669,17 +677,17 @@ def run(args):
             )
             for i in range(args.repeats)
         ]
-        counters = {
-            m.name: m.value
+        metrics = {
+            m.name: getattr(m, "value", None)
             for m in model.get_metrics()
             if m.name.startswith(("vllm:hisparse_", "vllm:spec_decode_"))
-            and isinstance(getattr(m, "value", None), (int, float))
         }
     finally:
         model.llm_engine.engine_core.shutdown()
+    if audit_emissions:
+        _check_audit_acceptance(args, runs, metrics)
+    counters = {name: value for name, value in metrics.items() if isinstance(value, (int, float))}
     if args.verify_copy:
-        if audit_emissions:
-            _check_audit_acceptance(args, runs, counters)
         fields = ["checked_bytes", "current_hits_by_lane", "target_d2h_bytes"]
         if args.cpu_prefetch:
             fields.append("cpu_prefetch")
