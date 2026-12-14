@@ -1,6 +1,6 @@
 # 950DT 上逐组测量 CPU 预取的通信掩盖率
 
-[逐层流水](cpu_pipeline.md) 中，组首层生成一次 Plan，三个跟随层分别提交 CPU gather 和 ACL H2D，按层发布就绪字。本次继续沿用这个发送顺序。所有层都可以在包未就绪时从 Host 回填。非空发送的次数、就绪率和时延分别统计。
+[逐层流水](cpu_pipeline.md) 中，组首层生成一次 Plan，三个跟随层分别提交 CPU gather 和 ACL H2D，按层发布就绪字。本报告记录 `br_wzj_hisparse-cover90` 的发送顺序。该版本允许在包未就绪时从 Host 回填。后续分支的行为见[强制等待与融合回填](strict_refill.md)。非空发送的次数、就绪率和时延分别统计。
 
 ## 如何启用
 
