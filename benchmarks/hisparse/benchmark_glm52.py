@@ -20,6 +20,8 @@ the KV budget if all pages remain resident. Add --cpu-prefetch to measure the
 fraction of each follower's miss rows consumed from staging. For a timing
 comparison use --ordered --cpu-prefetch --packed-sfa with and without
 --fused-refill. Copy instrumentation disables fused attention.
+To compare QKV refill paths, keep --ordered --cpu-prefetch and use
+--qkv-refill off, split or projection in separate runs without --fused-refill.
 Add --audit-accepted-drafts N to the byte check to exercise acceptance of N
 drafts followed by a rejection using the synthetic rejection sampler.
 For a TP1 decode trace, add --in-process --profile-dir TRACE. Each repetition
@@ -56,6 +58,8 @@ def engine_options(args):
         additional["hisparse_packed_sfa"] = True
     if getattr(args, "fused_refill", False):
         additional["hisparse_fused_refill"] = True
+    if getattr(args, "qkv_refill", "off") != "off":
+        additional["hisparse_qkv_refill"] = args.qkv_refill
     options = dict(
         model=str(args.model.resolve()),
         seed=args.seed,
@@ -617,6 +621,7 @@ def run(args):
         "cpu_prefetch",
         "packed_sfa",
         "fused_refill",
+        "qkv_refill",
         "output",
         "model",
         "prompts",
@@ -691,6 +696,7 @@ def run(args):
         cpu_prefetch=args.cpu_prefetch,
         packed_sfa=getattr(args, "packed_sfa", False),
         fused_refill=getattr(args, "fused_refill", False),
+        qkv_refill=getattr(args, "qkv_refill", "off"),
         workload=workload,
         summary=summary,
         counters=counters,
@@ -747,6 +753,12 @@ def main():
         "--packed-sfa", action="store_true", help="Read BF16 KV directly with the PA_BSND_PACKED operator build"
     )
     bench.add_argument("--fused-refill", action="store_true", help="Fuse CPU packet scatter into packed BF16 SFA")
+    bench.add_argument(
+        "--qkv-refill",
+        choices=("off", "split", "projection"),
+        default="off",
+        help="Fuse CPU packet scatter with the QKV A output split or MXFP8 projection",
+    )
     bench.add_argument("--verify-copy", action="store_true", help="Untimed TP1 current KV and bidirectional byte audit")
     bench.add_argument(
         "--audit-accepted-drafts",
@@ -788,6 +800,10 @@ def main():
             bench.error("--cpu-prefetch requires --ordered")
         if args.packed_sfa and not args.cpu_prefetch:
             bench.error("--packed-sfa requires --cpu-prefetch")
+        if args.qkv_refill != "off" and not args.cpu_prefetch:
+            bench.error("--qkv-refill requires --cpu-prefetch")
+        if args.qkv_refill != "off" and args.fused_refill:
+            bench.error("--qkv-refill is incompatible with --fused-refill")
         if args.fused_refill and (not args.packed_sfa or args.verify_copy):
             bench.error("--fused-refill requires --packed-sfa and is incompatible with --verify-copy instrumentation")
         if args.verify_copy and (not args.ordered or args.tp != 1 or not 1 <= args.batch <= 4):

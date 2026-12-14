@@ -1829,6 +1829,13 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
     // Sparse flash attention
+#ifdef VLLM_ASCEND_HISPARSE_QKV
+    ops.impl("hisparse_qkv_scatter", [](const at::Tensor &x, const at::Tensor &, const at::Tensor &,
+                                       const at::Tensor &, const at::Tensor &, const at::Tensor &hot,
+                                       const at::Tensor &, const at::Tensor &) {
+        return std::make_tuple(at::empty({x.size(0), 2048}, hot.options()), at::empty({x.size(0), 576}, hot.options()));
+    });
+#endif
     ops.impl("hisparse_scatter_sfa", [](const at::Tensor &query, const at::Tensor &, const at::Tensor &,
                                         const at::Tensor &, const at::Tensor &, const at::Tensor &,
                                         const at::Tensor &, const at::Tensor &, const at::Tensor &, double, int64_t) {

@@ -210,11 +210,28 @@ set(VLLM_ASCEND_C_COMMON_LIBS
   opapi
 )
 
-if(SOC_VERSION MATCHES "ascend310p.*|ascend950")
+if(SOC_VERSION MATCHES "ascend310p.*")
+  target_link_libraries(vllm_ascend_C PUBLIC ${VLLM_ASCEND_C_COMMON_LIBS})
+elseif(SOC_VERSION MATCHES "ascend950")
+  # Mixed Cube/Vector kernel using the CANN 950 single-source compiler.
+  find_program(HISPARSE_BISHENG bisheng HINTS "${ASCEND_HOME_PATH}/bin" REQUIRED)
+  set(QKV_DIR "${CMAKE_CURRENT_SOURCE_DIR}/csrc/attention/hisparse_qkv_scatter")
+  set(QKV_OBJ "${CMAKE_CURRENT_BINARY_DIR}/hisparse_qkv_scatter.o")
+  add_custom_command(
+    OUTPUT "${QKV_OBJ}"
+    COMMAND "${HISPARSE_BISHENG}" -x asc -O3 -std=c++17 --npu-arch=dav-3510 -fPIC
+            -c "${QKV_DIR}/hisparse_qkv_scatter.asc" -o "${QKV_OBJ}"
+    DEPENDS "${QKV_DIR}/hisparse_qkv_scatter.asc" "${QKV_DIR}/qkv_cube.h"
+    VERBATIM
+  )
+  set_source_files_properties("${QKV_OBJ}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+  target_sources(vllm_ascend_C PRIVATE "${QKV_OBJ}")
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_HISPARSE_QKV)
   target_link_libraries(
     vllm_ascend_C
     PUBLIC
     ${VLLM_ASCEND_C_COMMON_LIBS}
+    PRIVATE ascendc_runtime runtime ascendcl profapi
   )
 else()
   target_link_libraries(

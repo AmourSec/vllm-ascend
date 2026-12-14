@@ -34,6 +34,7 @@ from vllm_ascend.hisparse.cpu_prefetch import PrefetchSelection
 from vllm_ascend.hisparse.ordered_qli import ordered_qli, supports_ordered_qli
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
+from vllm_ascend.ops.triton.hisparse_qkv_split import register_qkv_split_warmup, split_and_scatter
 from vllm_ascend.ops.triton.hisparse_sparse_copy import register_sparse_copy_warmup
 
 # Bound the temporary D2D packing workspace independently of prefill length.
@@ -178,6 +179,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         if device.type == "npu" and get_ascend_config().hisparse_ordered_plan:
             register_sparse_copy_warmup(vllm_config)
+            if get_ascend_config().hisparse_qkv_refill == "split":
+                register_qkv_split_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if self.use_pcp:
             # Core PCP creates a new int64 idx_mapping per batch; the resolver
@@ -251,6 +254,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
     _packed_sfa: bool = False
     _fused_refill: bool = False
     _defer_refill: bool = False
+    _qkv_refill: str = "off"
+    _qkv_job: tuple | None = None
+    _qkv_done: bool = False
     _observe_plan = None
     _pending_pack: _PendingPack | None = None
 
@@ -289,6 +295,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.topk = self.index_group.logical_topk_indices.shape[-1]
         self._packed_sfa = get_ascend_config().hisparse_packed_sfa and not self._is_mtp_layer
         self._fused_refill = self._packed_sfa and get_ascend_config().hisparse_fused_refill
+        mode = get_ascend_config().hisparse_qkv_refill
+        if (
+            mode != "off"
+            and self.index_group_index > 0
+            # Only a leader with an ordered plan can publish CPU packets.
+            # Skip the extra projection weights for ordinary index-sharing groups.
+            and getattr(self.hisparse_cache.runtime.index_group, "_ascend_cpu_prefetch", False)
+            and not getattr(self.hisparse_cache.runtime.index_group, "_ascend_measure_prefetch", False)
+            and not self._is_mtp_layer
+            and not self.enable_sparse_sfa_c8
+            and parallel.tensor_parallel_size == 1
+            and self.vllm_config.lora_config is None
+            and (self.topk, self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim) == (2048, 2048, 512, 64)
+        ):
+            self._configure_qkv_refill(mode)
         self._ordered_qli = (
             get_ascend_config().hisparse_ordered_plan
             and self.has_indexer
@@ -509,20 +530,97 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 self._stage_refill(prefetch, ops.follower, attn_metadata)
         try:
             result = super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
-            if self._defer_refill:
+            if self._defer_refill or self._qkv_job is not None:
                 # A padded follower can skip attention. Its Hot state must
                 # still reflect the leader's plan before the next decode.
                 prefetch.wait(ops.follower)
             return result
         finally:
             self._defer_refill = False
+            self._qkv_job = None
+            self._qkv_done = False
             # Drain a submitted pack even if this forward skipped attention.
             if self._pending_pack is not None:
                 self._join_attention_pack()
 
+    def _configure_qkv_refill(self, mode):
+        if mode == "projection":
+            from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
+
+            proj = self.fused_qkv_a_proj
+            method = self._get_layer_quant_method(proj)
+            if (
+                type(method) is not AscendW8A8MXFP8DynamicLinearMethod
+                or method.group_size != 32
+                or proj.bias is not None
+            ):
+                return
+            proj._hisparse_qkv_projection = True
+        self._qkv_refill = mode
+
+    def _project_qkv_a(self, hidden_states):
+        if self._qkv_job is None:
+            return super()._project_qkv_a(hidden_states)
+
+        pf, layer = self._qkv_job
+        _, destination, counts = pf.pending
+        hot = pf.layers[layer][2]
+        proj = self.fused_qkv_a_proj
+        self._qkv_job = None
+        if hidden_states.dtype == torch.bfloat16 and hidden_states.shape == (counts.numel(), 6144):
+            if self._qkv_refill == "split":
+                qkv = proj(hidden_states)[0]
+                if qkv.dtype != torch.bfloat16 or not qkv.is_contiguous():
+                    pf.stage(layer)
+                    return qkv.split([2048, 576], dim=-1)
+                result = split_and_scatter(qkv, pf.fused_payload(layer), hot, destination, counts, self.q_lora_rank)
+            else:
+                method = self._get_layer_quant_method(proj)
+                x, xs = method._quantize_input(proj, hidden_states)
+                result = torch.ops._C_ascend.hisparse_qkv_scatter(
+                    x,
+                    proj._hisparse_qkv_weight,
+                    xs.view(torch.uint8),
+                    proj._hisparse_qkv_scale,
+                    pf.fused_payload(layer),
+                    hot,
+                    destination,
+                    counts,
+                )
+            # Hot and both outputs are now ordered on the current stream.
+            self._qkv_done = True
+            return result
+        pf.stage(layer)
+        return super()._project_qkv_a(hidden_states)
+
     def _stage_refill(self, pf, layer, metadata):
-        """Keep ordinary refills overlapped with QKV unless SFA can own the Hot write."""
+        """Choose one owner of this layer's strict wait and Hot write."""
         self._defer_refill = False
+        if (
+            self._qkv_refill != "off"
+            and layer == self.index_group_index - 1
+            and pf.totals is None
+            and pf.storage.native_control is not None
+            and pf.pending is not None
+            and not self.pcp_enabled
+            and 1 < metadata.num_decode_tokens <= 16
+            and (self._qkv_refill == "split" or hasattr(self.fused_qkv_a_proj, "_hisparse_qkv_weight"))
+        ):
+            hot = pf.layers[layer][2]
+            _, destination, counts = pf.pending
+            rows = metadata.num_decode_tokens
+            if (
+                hot.dtype == torch.bfloat16
+                and hot.shape[1:] == (128, 576)
+                and hot.stride()[1:] == (576, 1)
+                and hot.stride(0) >= 128 * 576
+                and hot.stride(0) % 576 == 0
+                and destination.shape == (rows, 2048)
+                and counts.shape == (rows,)
+                and all(t.dtype == torch.int32 and t.is_contiguous() for t in (destination, counts))
+            ):
+                self._qkv_job = (pf, layer)
+                return
         if (
             self._fused_refill
             and layer == self.index_group_index - 1
@@ -594,7 +692,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or pf.storage.native_control is None
             or pf.attention_rows is None
             or ops.follower is None
-            or not (pf.staged[ops.follower] or self._defer_refill)
+            or not (pf.staged[ops.follower] or self._defer_refill or self._qkv_done)
         ):
             return
         selection = pf.attention_rows
@@ -1065,7 +1163,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             prefetch = getattr(ops, "prefetch", None)
             if prefetch is not None and (not prefetch.active or metadata.num_prefills):
                 prefetch = None
-            if prefetch is not None and ops.follower is not None and not self._defer_refill:
+            if prefetch is not None and ops.follower is not None and not (self._defer_refill or self._qkv_done):
                 prefetch.wait(ops.follower)
             lengths = None
             if self.enable_sparse_sfa_c8:

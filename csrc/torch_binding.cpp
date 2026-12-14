@@ -57,6 +57,9 @@
 #include "attention/hisparse_resolve_residency/hisparse_resolve_residency_torch_adpt.h"
 #ifndef ASCEND_PLATFORM_310P
 #include "attention/hisparse_resolve_residency/hisparse_cpu_prefetch.h"
+#ifdef VLLM_ASCEND_HISPARSE_QKV
+#include "attention/hisparse_qkv_scatter/qkv_torch_adpt.h"
+#endif
 #endif
 #include "moe/dequant_situ_quant/dequant_situ_quant_torch_adpt.h"
 #include "moe/situ_mx_quant/situ_mx_quant_torch_adpt.h"
@@ -3231,6 +3234,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "                           int next_tokens=9223372036854775807, int attention_mode=2,"
         "                           bool return_softmax_lse=False) -> (Tensor attention_out, Tensor softmax_max, Tensor softmax_sum)"
     );
+#ifdef VLLM_ASCEND_HISPARSE_QKV
+    ops.def("hisparse_qkv_scatter(Tensor x, Tensor w, Tensor xs, Tensor ws, Tensor payload, Tensor(a!) hot, "
+            "Tensor destinations, Tensor counts) -> (Tensor, Tensor)");
+    ops.impl("hisparse_qkv_scatter", torch::kPrivateUse1, &vllm_ascend::hisparse_qkv_scatter);
+#endif
     ops.def("hisparse_scatter_sfa(Tensor query, Tensor(a!) hot, Tensor payload, Tensor sparse_indices, "
             "Tensor destinations, Tensor counts, Tensor query_ends, Tensor lengths, Tensor query_rope, "
             "float scale_value, int stride_rows) -> Tensor");

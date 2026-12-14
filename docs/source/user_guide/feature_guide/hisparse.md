@@ -162,6 +162,33 @@ view, plan or query shape is incompatible, the follower uses separate
 scatter and attention with the same mandatory payload wait. A failed
 fused dispatch is fatal because it may already have modified the cache.
 
+#### Fused refill and QKV A
+
+`hisparse_qkv_refill` defaults to `"off"`, which overlaps the separate
+Hot refill with the QKV projection. To test projection fusion, rebuild
+the Ascend 950DT extension and use the following settings.
+
+```bash
+--additional-config '{"hisparse_ordered_plan":true,"hisparse_cpu_prefetch":true,"hisparse_packed_sfa":true,"hisparse_qkv_refill":"projection"}'
+```
+
+- `"projection"` keeps dynamic MXFP8 quantization and then waits for the
+  follower's HBM packet. A single kernel projects QKV A on the Cube cores,
+  writes separate Q and KV outputs, and refills historical Hot slots on
+  the vector cores. The kernel uses an extra row-major copy of the MXFP8
+  weights and scales, about 15.86 MiB per eligible follower.
+- `"split"` keeps the native projection, waits for the same packet, then
+  splits the result and refills Hot in a single vector kernel.
+
+Both modes target GLM-5.2 BF16 decode with TP1, 2 to 16 query rows,
+a hidden dimension of 6144, a Q rank of 2048 and top-k 2048. They require
+mapped CPU prefetch and 128-row Hot pages with 576 elements per row.
+Projection fusion requires bias-free MXFP8 with groups of 32. Ineligible
+followers, including instrumented copies, retain the separate strict
+refill. LoRA and MTP draft layers do not use QKV fusion. The current
+token's KV write and SFA remain separate. Use only one of QKV fusion
+and `hisparse_fused_refill` in a given run.
+
 ### INT8 KV cache
 
 For A2/A3 INT8 C8, use a compatible INT8 KV model and replace the two dtype
