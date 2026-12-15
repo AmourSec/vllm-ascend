@@ -969,6 +969,30 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch):
     assert registry._registrations[launcher] == [((config,), {})]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_metadata_builder_registers_refill_routes_for_fused_sfa(monkeypatch, enabled):
+    from vllm_ascend.ops.triton import hisparse_refill_routes
+
+    config = make_mock_vllm_config()
+    config.compilation_config.max_cudagraph_capture_size = 0
+    config.additional_config = {
+        "hisparse_ordered_plan": True,
+        "hisparse_cpu_prefetch": True,
+        "hisparse_packed_sfa": True,
+        "hisparse_fused_refill": enabled,
+    }
+    ascend = NS(**config.additional_config, hisparse_qkv_refill="off")
+    monkeypatch.setattr(sfa_hisparse, "get_ascend_config", lambda: ascend)
+    monkeypatch.setattr(
+        AscendSFAMetadataBuilder, "__init__", lambda self, *args, **kwargs: setattr(self, "use_pcp", False)
+    )
+    registry = make_registry(config)
+    with registry.activate():
+        AscendHiSparseMetadataBuilder(NS(block_size=128), ["layer"], config, NS(type="npu"))
+    for launcher in (hisparse_refill_routes._REFILL_INDEX, hisparse_refill_routes._REFILL_ROUTE):
+        assert (launcher in registry._registrations) is enabled
+
+
 @pytest.fixture
 def prefill_mask_builder(monkeypatch):
     builder = AscendHiSparseMetadataBuilder.__new__(AscendHiSparseMetadataBuilder)
@@ -1302,7 +1326,7 @@ class TestOrderedPrefetchDispatch(TestCase):
             self.assertIsNone(impl._pending_pack)
             self.assertIsNone(pf.attention_rows)
 
-    def test_fused_refill_requires_the_bound_hot_view_and_a_matching_selection(self):
+    def _fused_refill_group(self, layouts):
         impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
         impl.index_group_index = 1
         impl._fused_refill = impl._packed_sfa = True
@@ -1310,18 +1334,23 @@ class TestOrderedPrefetchDispatch(TestCase):
         impl.topk, impl.kv_lora_rank, impl.qk_rope_head_dim, impl.num_kv_heads = 2048, 512, 64, 1
         impl.scale = 1.0
         query = torch.ones((2, 64, 512), dtype=torch.bfloat16)
-        ids = torch.zeros((2, 2048), dtype=torch.int32)
+        ids = torch.full((2, 2048), -1, dtype=torch.int32)
+        ids[0, :4] = torch.tensor([3, -1, 128, 3])
+        ordered = torch.full_like(ids, -1)
+        ordered[0, :3] = torch.tensor([3, 128, 3])
+        lengths = torch.tensor([3, 0], dtype=torch.int32)
+        destination = torch.full_like(ids, -1)
+        destination[0, 0] = 3
         counts = torch.tensor([1, 0], dtype=torch.int32)
-        selection = sfa_hisparse.PrefetchSelection(ids, ids, counts, ids[:, None])
-        cache = torch.empty((6, 128, 576), dtype=query.dtype)[1:]
-        hot = cache[::4]
+        selection = sfa_hisparse.PrefetchSelection(ids, ordered, lengths, ids[:, None])
+        caches = [torch.empty((pages + 1, 128, 576), dtype=query.dtype)[1:] for pages, _ in layouts]
         pf = NS(
             active=True,
-            storage=NS(native_control=object()),
-            staged=[False] * 3,
+            storage=NS(native_control=object(), stream=Mock()),
+            staged=[False] * len(layouts),
             attention_rows=selection,
-            pending=(ids, ids, counts),
-            layers=[(None, None, hot)],
+            pending=(ids, destination, counts),
+            layers=[(None, None, cache[::step]) for cache, (_, step) in zip(caches, layouts)],
             totals=None,
             stage=Mock(),
             wait=Mock(),
@@ -1329,7 +1358,7 @@ class TestOrderedPrefetchDispatch(TestCase):
         )
         metadata = NS(num_prefills=0, num_decode_tokens=2, num_actual_tokens=2)
         impl.hisparse_cache = NS(runtime=NS(cache_ops=NS(prefetch=pf, follower=0)))
-        impl.index_group = NS(physical_kv_cache=lambda i: cache)
+        impl.index_group = NS(physical_kv_cache=lambda i: caches[i - 1])
         workspace = (
             torch.empty((2, 2048, 1, 512), dtype=query.dtype),
             torch.empty((2, 2048, 1, 64), dtype=query.dtype),
@@ -1339,26 +1368,56 @@ class TestOrderedPrefetchDispatch(TestCase):
         )
         impl._workspace = lambda dtype: workspace
 
-        def run(current):
-            impl._stage_refill(pf, 0, metadata)
+        def run(layer, current):
+            impl.index_group_index = layer + 1
+            impl.hisparse_cache.runtime.cache_ops.follower = layer
+            impl._stage_refill(pf, layer, metadata)
             self.assertTrue(impl._defer_refill)
             impl._prefetch_attention(metadata, query.dtype)
-            return impl._attention_physical(query, query[..., :64], cache, current, prefetch=pf)
+            with patch.object(torch, "npu", create=True) as npu:
+                joining = impl._route_stream is not None
+                output = impl._attention_physical(query, query[..., :64], caches[layer], current, prefetch=pf)
+                if joining:
+                    npu.current_stream.return_value.wait_stream.assert_called_once_with(pf.storage.stream)
+                else:
+                    npu.current_stream.return_value.wait_stream.assert_not_called()
+                self.assertIsNone(impl._route_stream)
+                return output
+
+        return impl, pf, metadata, query, run
+
+    def test_fused_refill_requires_the_bound_hot_view_and_a_matching_selection(self):
+        impl, pf, metadata, query, run = self._fused_refill_group([(5, 4)] * 3)
+        hot = pf.layers[0][2]
+        selection = pf.attention_rows
+        ids = selection.indices
+        _, destination, counts = pf.pending
+        routes = torch.where(selection.ordered == 3, -2, selection.ordered)
+        table = torch.empty((2, 4096), dtype=torch.int32)
 
         with (
             patch.object(hisparse_ops, "pack_attention_rows") as pack,
+            patch.object(sfa_hisparse, "prepare_refill_routes", return_value=(routes, table)) as prepare,
             patch.object(torch.ops._C_ascend, "hisparse_scatter_sfa", return_value=query.clone(), create=True) as fused,
             patch.object(torch.ops._C_ascend, "npu_sparse_flash_attention", return_value=query, create=True) as sfa,
         ):
-            result = run(ids)
+            result = run(0, ids)
             self.assertTrue(torch.equal(result[0], query[0]))
             self.assertEqual(result[1].count_nonzero().item(), 0)
             pf.stage.assert_not_called()
             pf.wait.assert_not_called()
             pf.fused_payload.assert_called_once_with(0)
+            prepare.assert_called_once_with(
+                selection.ordered, selection.lengths, destination, counts, 640, 512, stream=pf.storage.stream
+            )
             self.assertEqual(fused.call_args.args[1].data_ptr(), hot.data_ptr())
             self.assertEqual(fused.call_args.args[-1], 512)
             self.assertIs(fused.call_args.args[2], pf.fused_payload.return_value)
+            self.assertEqual(fused.call_args.args[3].shape, (2, 1, 2048))
+            self.assertEqual(fused.call_args.args[3].data_ptr(), routes.data_ptr())
+            self.assertIs(fused.call_args.args[4], table)
+            self.assertIs(fused.call_args.args[5], counts)
+            self.assertEqual(fused.call_args.args[7].tolist(), [3, 1])
             pack.assert_not_called()
             sfa.assert_not_called()
 
@@ -1366,13 +1425,15 @@ class TestOrderedPrefetchDispatch(TestCase):
             order = []
             pf.wait.side_effect = lambda _: order.append("wait")
             pack.side_effect = lambda *args: order.append("pack")
-            run(ids.clone())
+            run(0, ids.clone())
             self.assertEqual(order, ["wait", "pack"])
+            prepare.assert_called_once()
+            pf.fused_payload.assert_called_once_with(0)
             fused.assert_called_once()
             sfa.assert_called_once()
             fused.side_effect = RuntimeError("dispatch failed")
             with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
-                run(ids)
+                run(0, ids)
             sfa.assert_called_once()
             pf.wait.assert_called_once_with(0)
 
@@ -1380,6 +1441,62 @@ class TestOrderedPrefetchDispatch(TestCase):
         impl._stage_refill(pf, 0, metadata)
         pf.stage.assert_called_once_with(0)
         self.assertFalse(impl._defer_refill)
+
+    def test_route_launch_failure_leaves_no_deferred_refill(self):
+        impl, pf, metadata, _, _ = self._fused_refill_group([(5, 4)] * 3)
+        selection = pf.attention_rows
+        impl.index_group_index = 1
+        with (
+            patch.object(sfa_hisparse, "prepare_refill_routes", side_effect=RuntimeError("launch failed")),
+            self.assertRaisesRegex(RuntimeError, "launch failed"),
+        ):
+            impl._stage_refill(pf, 0, metadata)
+        self.assertFalse(impl._defer_refill)
+        self.assertIsNone(impl._route_stream)
+        self.assertIs(pf.attention_rows, selection)
+        pf.stage.assert_not_called()
+        pf.wait.assert_not_called()
+        pf.fused_payload.assert_not_called()
+
+    def test_fused_refill_reuses_routes_only_for_matching_capacity_and_stride(self):
+        for last_layout in ((5, 4), (6, 4), (5, 2), (9, 4)):
+            with self.subTest(last_layout=last_layout):
+                _, pf, _, query, run = self._fused_refill_group([(5, 4), (5, 4), last_layout])
+                selection = pf.attention_rows
+                self.assertIsNone(selection.refill_routes)
+                plans = [
+                    (torch.empty_like(selection.ordered), torch.empty((2, 4096), dtype=torch.int32)) for _ in range(2)
+                ]
+                payloads = [object() for _ in range(3)]
+                pf.fused_payload.side_effect = payloads
+                rebuild = last_layout not in ((5, 4), (6, 4))
+                with (
+                    patch.object(sfa_hisparse, "prepare_refill_routes", side_effect=plans) as prepare,
+                    patch.object(
+                        torch.ops._C_ascend, "hisparse_scatter_sfa", return_value=query.clone(), create=True
+                    ) as fused,
+                ):
+                    for layer in range(3):
+                        run(layer, selection.indices)
+                        routes, table = plans[int(layer == 2 and rebuild)]
+                        args = fused.call_args.args
+                        self.assertIs(args[2], payloads[layer])
+                        self.assertEqual(args[3].data_ptr(), routes.data_ptr())
+                        self.assertIs(args[4], table)
+                        if layer < 2:
+                            capacity, stride, cached_routes, cached_table = pf.attention_rows.refill_routes
+                            self.assertEqual((capacity, stride), (640, 512))
+                            self.assertIs(cached_routes, routes)
+                            self.assertIs(cached_table, table)
+                    self.assertIsNone(pf.attention_rows)
+                    self.assertEqual(pf.fused_payload.call_args_list, [call(0), call(1), call(2)])
+                    self.assertEqual(prepare.call_count, 2 if rebuild else 1)
+                    pages, step = last_layout
+                    span = ((pages - 1) // step * step + 1) * 128
+                    self.assertEqual(prepare.call_args.args[-2:], (span, step * 128))
+                    self.assertEqual(fused.call_count, 3)
+                    pf.stage.assert_not_called()
+                    pf.wait.assert_not_called()
 
     def test_only_matching_followers_reuse_leader_selection(self):
         from contextlib import nullcontext

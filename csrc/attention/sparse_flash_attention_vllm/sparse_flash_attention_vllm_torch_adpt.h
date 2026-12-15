@@ -195,8 +195,12 @@ at::Tensor hisparse_scatter_sfa(
     for (const auto *t : {&sparse_indices, &destinations, &counts, &query_ends, &lengths}) {
         TORCH_CHECK(t->scalar_type() == at::kInt && t->is_contiguous(), "Expected dense int32 HiSparse descriptors");
     }
+    // The wide table carries compact physical destinations followed by a
+    // unique writer per packet row. Keep the raw logical-slot ABI as well.
+    const bool routed = rows <= 32 && destinations.sizes() == at::IntArrayRef({rows, 4096});
     TORCH_CHECK(sparse_indices.sizes() == at::IntArrayRef({rows, 1, 2048}) &&
-                destinations.sizes() == at::IntArrayRef({rows, 2048}) && counts.sizes() == at::IntArrayRef({rows}) &&
+                (routed || destinations.sizes() == at::IntArrayRef({rows, 2048})) &&
+                counts.sizes() == at::IntArrayRef({rows}) &&
                 query_ends.sizes() == counts.sizes() && lengths.sizes() == counts.sizes(),
                 "Invalid HiSparse scatter plan or sequence lengths");
     // The existing ACLNN schema carries counts through its BF16 key_rope slot.

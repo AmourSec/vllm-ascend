@@ -490,9 +490,10 @@ __aicore__ inline void SparseFlashAttentionVllmKernelMla<CubeBlockType, VecBlock
 template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline void SparseFlashAttentionVllmKernelMla<CubeBlockType, VecBlockType>::Process()
 {
-    // Every AIC and AIV, including idle cores, must join before any core
-    // reads Hot. ProcessMainLoop may return early on idle cores.
-    if (KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_SCATTER || this->sharedParams.needInit) {
+    // Only the legacy scatter reads newly written Hot rows. Routed reads
+    // come from the packet, including repeated selections on other AIVs.
+    if ((KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_SCATTER && !this->sharedParams.routedRefill) ||
+        this->sharedParams.needInit) {
         SyncAll<false>();
     }
 

@@ -35,6 +35,7 @@ from vllm_ascend.hisparse.ordered_qli import ordered_qli, supports_ordered_qli
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 from vllm_ascend.ops.triton.hisparse_qkv_split import register_qkv_split_warmup, split_and_scatter
+from vllm_ascend.ops.triton.hisparse_refill_routes import prepare_refill_routes, register_refill_routes_warmup
 from vllm_ascend.ops.triton.hisparse_sparse_copy import register_sparse_copy_warmup
 
 # Bound the temporary D2D packing workspace independently of prefill length.
@@ -179,6 +180,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         if device.type == "npu" and get_ascend_config().hisparse_ordered_plan:
             register_sparse_copy_warmup(vllm_config)
+            if get_ascend_config().hisparse_fused_refill:
+                register_refill_routes_warmup(vllm_config)
             if get_ascend_config().hisparse_qkv_refill == "split":
                 register_qkv_split_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
@@ -254,6 +257,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
     _packed_sfa: bool = False
     _fused_refill: bool = False
     _defer_refill: bool = False
+    _route_stream: "torch.npu.Stream | None" = None
     _qkv_refill: str = "off"
     _qkv_job: tuple | None = None
     _qkv_done: bool = False
@@ -539,6 +543,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self._defer_refill = False
             self._qkv_job = None
             self._qkv_done = False
+            self._join_refill_routes()
             # Drain a submitted pack even if this forward skipped attention.
             if self._pending_pack is not None:
                 self._join_attention_pack()
@@ -636,7 +641,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             rows = metadata.num_decode_tokens
             # An HMA view starts at this layer's first page, but consecutive
             # logical Hot pages may be several physical pages apart.
-            self._defer_refill = (
+            if (
                 self._can_read_packed(cache, pf.attention_rows)
                 and pf.attention_rows.ordered.size(0) == rows
                 and hot.data_ptr() == cache.data_ptr()
@@ -650,9 +655,31 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 and counts.shape == (rows,)
                 and destination.is_contiguous()
                 and counts.is_contiguous()
-            )
-        if not self._defer_refill:
-            pf.stage(layer)
+            ):
+                # An HMA view may include trailing pages from other layers.
+                # Only the span through this layer's last Hot page identifies
+                # the layout. Build once alongside the first follower's QKV.
+                stride = hot.stride(0) // 576
+                span = (hot.size(0) - 1) * stride + 128
+                selection = pf.attention_rows
+                cached = selection.refill_routes
+                if cached is None or cached[:2] != (span, stride):
+                    stream = pf.storage.stream
+                    routes, table = prepare_refill_routes(
+                        selection.ordered, selection.lengths, destination, counts, span, stride, stream=stream
+                    )
+                    self._route_stream = stream
+                    pf.attention_rows = selection._replace(refill_routes=(span, stride, routes, table))
+                # Only defer after a successful dispatch. A failed graph
+                # capture can reuse this layer before the next decode.
+                self._defer_refill = True
+                return
+        pf.stage(layer)
+
+    def _join_refill_routes(self):
+        if self._route_stream is not None:
+            torch.npu.current_stream().wait_stream(self._route_stream)
+            self._route_stream = None
 
     def _can_read_packed(self, cache, selection):
         """Check graph-static properties before skipping the side-stream pack."""
@@ -921,21 +948,22 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if self.index_group_index == len(prefetch.staged):
                 prefetch.attention_rows = None
         if self._defer_refill:
+            self._join_refill_routes()
             layer = self.index_group_index - 1
             self._defer_refill = False
             if packed_kv is not None:
                 # One whole decode chunk, with no outstanding side-stream pack.
                 # After dispatch the operator owns the Hot mutation. Never
                 # retry a failed operator with partially updated pages.
-                _, destination, counts = prefetch.pending
-                stride_rows = prefetch.layers[layer][2].stride(0) // 576
+                _, _, counts = prefetch.pending
+                _, stride_rows, routes, table = shared.refill_routes
                 bounded = shared.bounded if shared.bounded is not None else shared.lengths.clamp_min(1)
                 result = torch.ops._C_ascend.hisparse_scatter_sfa(
                     query,
                     packed_kv,
                     prefetch.fused_payload(layer),
-                    shared.ordered.unsqueeze(1),
-                    destination,
+                    routes.unsqueeze(1),
+                    table,
                     counts,
                     query_ends[:rows],
                     bounded,

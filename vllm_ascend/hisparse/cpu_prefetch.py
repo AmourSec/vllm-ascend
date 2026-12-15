@@ -42,6 +42,8 @@ class PrefetchSelection(NamedTuple):
     sparse_indices: torch.Tensor
     bounded: torch.Tensor | None = None
     empty: torch.Tensor | None = None
+    # Shared only within this selection and the same physical page geometry.
+    refill_routes: tuple[int, int, torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass

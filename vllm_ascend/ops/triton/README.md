@@ -129,6 +129,7 @@ configuration rather than the runner input or sampling interface.
 | [kda/utils.py](kda/utils.py) | KDA computation |
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
 | [hisparse_plan.py](hisparse_plan.py) | [HiSparse ordered Top-K conversion, paged miss planning and SFA index publication](docs/hisparse_plan.md) |
+| [hisparse_refill_routes.py](hisparse_refill_routes.py) | [HiSparse packet ordinals and SFA write owners](docs/hisparse_refill_routes.md) |
 | [hisparse_sparse_copy.py](hisparse_sparse_copy.py) | [HiSparse ordered-plan refill from MemFabric](docs/hisparse_sparse_copy.md) |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |

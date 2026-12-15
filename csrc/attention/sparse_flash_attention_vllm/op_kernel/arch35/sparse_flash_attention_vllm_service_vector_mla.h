@@ -124,6 +124,10 @@ private:
         int64_t s2StartIdx, const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline uint32_t CopyInKvSparse(LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t token0Idx,
         int64_t token1Idx, const RunInfo &runInfo, ConstInfo &constInfo);
+    __aicore__ inline void CopyRoutedKv(Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm,
+                                       const RunInfo &runInfo, ConstInfo &constInfo);
+    __aicore__ inline void LoadRoutedRow(LocalTensor<KV_T> ub, int32_t index, uint32_t capacity,
+                                         uint32_t position, uint32_t lane, uint32_t *writes, uint32_t &pending);
     __aicore__ inline void CopyInPackedRow(LocalTensor<KV_T> dst, int64_t physical, uint32_t capacity);
     __aicore__ inline void CalSparseCalSize(const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline void CopyOutKvUb2Gm(Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm,
@@ -152,6 +156,9 @@ private:
     GlobalTensor<OUTPUT_T> attentionOutGm;
     GlobalTensor<KV_T> keyGm;
     GlobalTensor<KV_T> keyRopeGm;
+    GlobalTensor<KV_T> refillGm;
+    uint32_t refillRows = 0;
+    uint32_t ownerBase = 0;
     GlobalTensor<int32_t> sparseIndicesGm;
     GlobalTensor<int32_t> blockTableGm;
     GlobalTensor<int32_t> cuSeqlensQGm;
@@ -291,6 +298,37 @@ SFAVectorService<TEMPLATE_ARGS>::ScatterPrefetched(__gm__ uint8_t *value, __gm__
     const uint32_t capacity = params.maxBlockNumPerBatch * blockSize;
     const uint32_t payloadRows = params.nextTokens;
     const uint32_t team = GetBlockNum() * CV_RATIO;
+    if (stride == 0) {
+        // Compact descriptors are shared by all followers. Only rows absent
+        // from the entire attention selection still need a standalone copy.
+        refillGm.SetGlobalBuffer((__gm__ KV_T *)value);
+        ownerBase = params.batchSize * topK;
+        for (uint32_t row = 0; row < params.batchSize; ++row) {
+            const uint32_t count = static_cast<uint32_t>(counts.GetValue(row));
+            if (unlikely(count > topK || count > payloadRows - refillRows)) {
+                break;
+            }
+            refillRows += count;
+        }
+        uint32_t bank = 0;
+        for (uint32_t i = GetBlockIdx(); i < refillRows; i += team) {
+            if (likely(blockTableGm.GetValue(ownerBase + i) != INT32_MAX)) {
+                continue;
+            }
+            const uint32_t dst = static_cast<uint32_t>(blockTableGm.GetValue(i));
+            if (dst < capacity) {
+                LocalTensor<KV_T> ub = stage0OutBuf[bank].template Get<KV_T>();
+                WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[bank]);
+                DataCopy(ub, refillGm[i * width], width);
+                SetFlag<HardEvent::MTE2_MTE3>(mte2ToMte3[bank]);
+                WaitFlag<HardEvent::MTE2_MTE3>(mte2ToMte3[bank]);
+                DataCopy(keyGm[static_cast<uint64_t>(dst) * width], ub, width);
+                SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[bank]);
+                bank ^= 1;
+            }
+        }
+        return;
+    }
     uint32_t tile = GetBlockIdx();
     uint32_t prefix = 0;
     uint32_t pingPong = 0;
@@ -323,6 +361,27 @@ SFAVectorService<TEMPLATE_ARGS>::ScatterPrefetched(__gm__ uint8_t *value, __gm__
         prefix += count;
     }
     PipeBarrier<PIPE_ALL>();
+}
+
+// A negative route -2-i selects packet row i. The first valid occurrence
+// writes Hot, all other occurrences read that same immutable packet row.
+TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
+SFAVectorService<TEMPLATE_ARGS>::LoadRoutedRow(LocalTensor<KV_T> ub, int32_t index, uint32_t capacity,
+                                              uint32_t position, uint32_t lane, uint32_t *writes, uint32_t &pending)
+{
+    if (likely(static_cast<uint32_t>(index) < capacity)) {
+        DataCopy(ub, keyGm[static_cast<uint64_t>(index) * 576], 576);
+        return;
+    }
+    if (index < -1 && static_cast<uint32_t>(-2 - index) < refillRows) {
+        const uint32_t ordinal = static_cast<uint32_t>(-2 - index);
+        DataCopy(ub, refillGm[ordinal * 576], 576);
+        if (blockTableGm.GetValue(ownerBase + ordinal) == static_cast<int32_t>(position)) {
+            writes[pending++] = ordinal * 16 + lane;
+        }
+        return;
+    }
+    CopyInPackedRow(ub, index, capacity);
 }
 
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void
@@ -487,6 +546,43 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
     v0ResGm.SetCrossCore();
 }
 
+// Routed TND has a dense 2048-column selection per query. Compute the
+// base only once per partition. The four AIVs at G=128 own disjoint rows.
+TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>::CopyRoutedKv(
+    Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm,
+    const RunInfo &runInfo, ConstInfo &constInfo)
+{
+    const uint32_t capacity = maxBlockNumPerBatch * blockSize;
+    const uint32_t batchStart = runInfo.boIdx == 0 ? 0 : cuSeqlensQGm.GetValue(runInfo.boIdx - 1);
+    const uint32_t base = (batchStart + runInfo.s1oIdx) * 2048 + runInfo.s2LoopCount * constInfo.s2BaseSize;
+    uint32_t bank = 0;
+    for (uint32_t start = sparseS2Start; start < sparseS2End; start += 16) {
+        const uint32_t rows = Min(16U, static_cast<uint32_t>(sparseS2End) - start);
+        uint32_t writes[16];
+        uint32_t pending = 0;
+        LocalTensor<Q_T> ub = stage0OutBuf[bank].template Get<Q_T>();
+        WaitFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[bank]);
+#pragma unroll 4
+        for (uint32_t lane = 0; lane < rows; ++lane) {
+            const uint32_t pos = base + start + lane;
+            LoadRoutedRow(ub[lane * 576], sparseIndicesGm.GetValue(pos), capacity, pos, lane, writes, pending);
+        }
+        SetFlag<HardEvent::MTE2_MTE3>(mte2ToMte3[bank]);
+        WaitFlag<HardEvent::MTE2_MTE3>(mte2ToMte3[bank]);
+        // Both transfers use the same UB tile. Retire both MTE3 writes
+        // before the next MTE2 can reuse this bank.
+        CopyOutKvUb2Gm(v0ResGm, ub, rows, start, runInfo, constInfo);
+        for (uint32_t i = 0; i < pending; ++i) {
+            const uint32_t dst = static_cast<uint32_t>(blockTableGm.GetValue(writes[i] / 16));
+            if (likely(dst < capacity)) {
+                DataCopy(keyGm[static_cast<uint64_t>(dst) * 576], ub[(writes[i] % 16) * 576], 576);
+            }
+        }
+        SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[bank]);
+        bank ^= 1;
+    }
+}
+
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
     Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> &outputL1,
     Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> &v0ResGm,
@@ -494,6 +590,12 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
 {
     if (sparseCalSize == 0) {
         return;
+    }
+    if constexpr (KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_SCATTER) {
+        if (ownerBase != 0) {
+            CopyRoutedKv(v0ResGm, runInfo, constInfo);
+            return;
+        }
     }
     bool meetEnd = false;
     int64_t s2Start = sparseS2Start;
@@ -540,7 +642,6 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
         }
         SetFlag<HardEvent::MTE2_MTE3>(mte2ToMte3[pingPong]);
         WaitFlag<HardEvent::MTE2_MTE3>(mte2ToMte3[pingPong]);
-        // 2、copy kv out, ub -> l1
         CopyOutKvUb2Gm(v0ResGm, stage0OutUb, dealRow, s2Start, runInfo, constInfo);
         SetFlag<HardEvent::MTE3_MTE2>(mte3ToMte2[pingPong]);
         s2Start += dealRow;
@@ -863,6 +964,8 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void SFAVectorService<TEMPLATE_ARGS>:
 {
     // TODO参数整改
     auto &sparseAttnSharedkvBaseParams = this->tilingData->baseParams;
+    sharedParams.routedRefill = KV_LAYOUT_T == SFA_LAYOUT::PA_BSND_SCATTER &&
+        sparseAttnSharedkvBaseParams.preTokens == 0;
     sharedParams.bSize = sparseAttnSharedkvBaseParams.batchSize;
     sharedParams.n2Size = 1;
     sharedParams.gSize = sparseAttnSharedkvBaseParams.nNumOfQInOneGroup;

@@ -9,11 +9,39 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
+from vllm_ascend.ops.triton import hisparse_refill_routes as routes
 from vllm_ascend.ops.triton import hisparse_sparse_copy as refill
 from vllm_ascend.ops.triton.hisparse_qkv_split import HiSparseQkvSplitKernel, register_qkv_split_warmup
 
 
 class TestHiSparseSparseCopy(unittest.TestCase):
+    def test_fused_refill_warms_both_route_kernels_without_launching(self):
+        config = make_mock_vllm_config()
+        launchers = [
+            (routes.HiSparseRefillIndexKernel(), ("destinations", "counts", "reverse", "table")),
+            (routes.HiSparseRefillRouteKernel(), ("ordered", "lengths", "counts", "reverse", "table", "routes")),
+        ]
+        config.additional_config = {"hisparse_cpu_prefetch": True, "hisparse_packed_sfa": True}
+        for launcher, _ in launchers:
+            self.assertEqual(launcher.get_warmup_keys(config), [])
+
+        config.additional_config["hisparse_fused_refill"] = True
+        registry = make_registry(config)
+        with registry.activate():
+            routes.register_refill_routes_warmup(config)
+        self.assertEqual(len(registry), 2)
+        for launcher, pointers in launchers:
+            with self.subTest(kernel=type(launcher).__name__), patch.object(launcher, "kernel") as kernel:
+                (key,) = launcher.get_warmup_keys(config)
+                launcher.compile(key)
+                kernel.__getitem__.assert_not_called()
+                kernel.warmup.assert_called_once()
+                args = kernel.warmup.call_args.kwargs
+                self.assertEqual((args["PAGE"], args["TOPK"], args["MAX_ROWS"]), (128, 2048, 32))
+                self.assertEqual(args["TILE"], key.tile)
+                for name in pointers:
+                    self.assertEqual(args[name].dtype, torch.int32)
+
     def test_qkv_split_warmup_only_for_split_followers(self):
         config = make_mock_vllm_config()
         launcher = HiSparseQkvSplitKernel()

@@ -389,7 +389,11 @@ void SFAMlaTiling::FillTilingBaseParamsMla()
     tilingData_.baseParams.set_sparseMode(sfaInfo_->sparseMode);
     // The scatter template uses these two otherwise unused window fields for
     // the HMA page stride (rows) and the size of the compact staging buffer.
-    tilingData_.baseParams.set_preTokens(sfaInfo_->preTokens);
+    // Routed destinations already include the HMA stride. Zero is reserved
+    // for this layout, as a logical Hot page stride is at least 128.
+    const bool routed = IsScatterKv(sfaInfo_->opParamInfo) &&
+        sfaInfo_->opParamInfo.blockTable.tensor->GetStorageShape().GetDim(1) == 2 * PACKED_TOPK;
+    tilingData_.baseParams.set_preTokens(routed ? 0 : sfaInfo_->preTokens);
     tilingData_.baseParams.set_nextTokens(IsScatterKv(sfaInfo_->opParamInfo) ?
         sfaInfo_->opParamInfo.value.shape->GetStorageShape().GetDim(0) : sfaInfo_->nextTokens);
     tilingData_.baseParams.set_sparseBlockSize(sfaInfo_->sparseBlockSize);
@@ -1930,8 +1934,10 @@ ge::graphStatus SFAInfoParser::GetMaxBlockNumPerBatch()
     if (IsScatterKv(opParamInfo_)) {
         // block_table carries one logical Hot destination per miss. The
         // attention span is still 2048 tokens, i.e. 16 logical pages.
-        OP_CHECK_IF(opParamInfo_.blockTable.tensor->GetStorageShape().GetDim(1) != PACKED_TOPK,
-            OP_LOGE(opName_, "PA_BSND_SCATTER requires [batch, 2048] destinations."),
+        const auto &shape = opParamInfo_.blockTable.tensor->GetStorageShape();
+        const bool routed = shape.GetDim(1) == 2 * PACKED_TOPK && bSize_ <= 32;
+        OP_CHECK_IF(shape.GetDim(0) != bSize_ || (shape.GetDim(1) != PACKED_TOPK && !routed),
+            OP_LOGE(opName_, "PA_BSND_SCATTER requires logical destinations or a compact writer table."),
             return ge::GRAPH_FAILED);
         maxBlockNumPerBatch_ = PACKED_TOPK / PACKED_BLOCK_SIZE;
     }

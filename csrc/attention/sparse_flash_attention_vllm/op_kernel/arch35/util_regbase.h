@@ -230,7 +230,8 @@ struct RunInfo {
     uint32_t s2Size;  \
     uint32_t dSize : 10;  \
     int64_t dSizeVInput : 12;  \
-    uint32_t needInit : 4; \
+    uint32_t needInit : 3; \
+    uint32_t routedRefill : 1; \
     uint32_t layoutType : 4;  \
     uint32_t isActualSeqLengthsNull : 1; \
     uint32_t isActualSeqLengthsKVNull : 1; \

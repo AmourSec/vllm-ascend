@@ -149,11 +149,16 @@ enabling the experimental fused path. Use the same build on all ranks.
 ```
 
 `hisparse_packed_sfa` lets SFA read packed BF16 KV directly.
-`hisparse_fused_refill` lets the same kernel scatter a completed packet
-into the layer's Hot pages before reading them. A device-wide barrier
-separates the writes and attention reads. This saves a kernel launch and
-moves the scatter from the QKV side stream into the attention critical
-path. Benchmark both settings with your workload.
+With `hisparse_fused_refill`, the first eligible follower matches packet
+rows to the group's ordered attention indices alongside QKV projection.
+Followers with the same Hot layout reuse this mapping. Each follower
+waits for its own H2D completion. For a selected miss, the vector core
+reads the packet into UB and uses the same row for attention and Hot
+writeback. Repeated selections also read the packet, with one writer per
+Hot destination. Unselected packet rows still update Hot. Hits read the
+cache directly. The new path avoids a device-wide scatter barrier and a
+read of the freshly written row. Mapping and writeback have a cost, so
+measure the complete decode step with your workload.
 
 Fusion applies to mapped, uninstrumented decode followers with a shared
 selection, 2 to 32 query rows, top-k 2048 and a contiguous physical cache
